@@ -4,9 +4,10 @@ import { ChevronDown, ChevronRight } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { catalogApi, type Pack, type Specialist } from "@/lib/work";
 import { EmptyState } from "./bits";
+import { sayBudget } from "./Budget";
 import { Button } from "./ui/button";
 import { Card } from "./ui/card";
-import { Dialog, DialogBody, DialogContent, DialogHeader } from "./ui/dialog";
+import { Dialog, DialogBody, DialogContent, DialogFooter, DialogHeader } from "./ui/dialog";
 import { Input, Switch } from "./ui/fields";
 import { Markdown } from "./ui/markdown";
 
@@ -36,26 +37,87 @@ function SpecialistDialog({ id, onClose }: { id: string | null; onClose: () => v
   );
 }
 
+/** Which of a pack's specialists are on: asked when the pack is turned on, and from "choose" afterwards. */
+function ChooseDialog({ pack, onClose, onSave }: { pack: Pack | null; onClose: () => void; onSave: (p: Pack, names: string[]) => Promise<void> }) {
+  const [picked, setPicked] = useState<Set<string>>(new Set());
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    if (!pack) return;
+    setPicked(new Set(pack.only?.length ? pack.only : pack.specialists.map((x) => x.name)));
+  }, [pack]);
+  if (!pack) return null;
+  const all = pack.specialists.map((x) => x.name);
+  const flip = (name: string) => setPicked((cur) => { const n = new Set(cur); if (n.has(name)) n.delete(name); else n.add(name); return n; });
+  const save = async () => {
+    setBusy(true);
+    try { await onSave(pack, all.filter((n) => picked.has(n))); } finally { setBusy(false); }
+  };
+  return (
+    <Dialog open onOpenChange={(o) => !o && onClose()}>
+      <DialogContent className="max-w-xl" data-choose-specialists={pack.name}>
+        <DialogHeader title={pack.enabled ? `Specialists of ${pack.title}` : `Turn on ${pack.title}`}
+          description="Tick the specialists the lead may use. The others stay off. A specialist costs nothing until a run works as it." />
+        <DialogBody className="grid gap-2">
+          <div className="flex items-center gap-2 text-[12px] text-muted">
+            <span className="num" data-chosen-count>{picked.size} of {all.length} chosen</span>
+            <span className="ml-auto flex items-center gap-1">
+              <Button size="xs" variant="ghost" onClick={() => setPicked(new Set(all))} data-choose-all>all</Button>
+              <Button size="xs" variant="ghost" onClick={() => setPicked(new Set())} data-choose-none>none</Button>
+            </span>
+          </div>
+          <div className="max-h-[52vh] overflow-y-auto rounded-md border border-border">
+            {pack.specialists.map((x) => (
+              <label key={x.id} className="flex cursor-pointer items-start gap-2.5 border-b border-border px-3 py-2 last:border-b-0 hover:bg-surface-2" data-choose={x.name}>
+                <input type="checkbox" className="mt-[3px] h-3.5 w-3.5 shrink-0 accent-[var(--color-fg)]" checked={picked.has(x.name)} onChange={() => flip(x.name)} />
+                <span className="min-w-0 flex-1">
+                  <span className="block text-[12.5px] font-medium text-fg">{x.title}</span>
+                  <span className="block break-words text-[12px] leading-[18px] text-muted">{x.summary || x.description}</span>
+                </span>
+              </label>
+            ))}
+          </div>
+        </DialogBody>
+        <DialogFooter>
+          <Button variant="ghost" onClick={onClose}>Cancel</Button>
+          <Button variant="primary" disabled={!picked.size || busy} onClick={save} data-choose-save>
+            {pack.enabled ? "Save" : picked.size === all.length ? `Turn on all ${all.length}` : `Turn on ${picked.size} specialist${picked.size === 1 ? "" : "s"}`}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 /**
  * The catalog: specialists the lead can staff a run with when no agent of yours is suited to the work. A pack does
- * nothing until it is turned on, and a specialist is loaded only into the run that uses it.
+ * nothing until it is turned on, you choose which of its specialists are, and one is loaded only into the run that
+ * uses it.
  */
 export function CatalogSection() {
   const [packs, setPacks] = useState<Pack[] | null>(null);
   const [open, setOpen] = useState<Record<string, boolean>>({});
   const [view, setView] = useState<string | null>(null);
+  const [choose, setChoose] = useState<Pack | null>(null);
   const [source, setSource] = useState("");
   const [busy, setBusy] = useState(false);
   const reload = useCallback(() => catalogApi.get().then((r) => setPacks(r.packs)).catch(() => setPacks([])), []);
   useEffect(() => { reload(); }, [reload]);
-  const toggle = async (p: Pack, on: boolean) => {
+  const said = (p: Pack, n: number) => (n === p.specialists.length ? `all ${n} specialist${n === 1 ? "" : "s"}` : `${n} of its ${p.specialists.length} specialists`);
+  const set = async (p: Pack, on: boolean, names?: string[]) => {
     try {
-      await catalogApi.toggle(p.name, on);
-      toast(on ? `${p.title} is on: the lead can use its ${p.specialists.length} specialist${p.specialists.length === 1 ? "" : "s"}` : `${p.title} is off`);
-      reload();
+      await catalogApi.toggle(p.name, on, names);
+      if (!on) toast(`${p.title} is off`);
+      else toast(`${p.title} is on: the lead can use ${said(p, names ? names.length : p.specialists.length)}`);
+      await reload();
     } catch (e) {
       toast.error(String((e as Error).message));
     }
+  };
+  /** One specialist of a pack that is on: switching the last one off turns the pack off. */
+  const flip = (p: Pack, name: string, on: boolean) => {
+    const cur = p.specialists.filter((x) => x.enabled).map((x) => x.name);
+    const next = on ? [...cur, name] : cur.filter((n) => n !== name);
+    return next.length ? set(p, true, next) : set(p, false);
   };
   const importPack = async () => {
     setBusy(true);
@@ -71,52 +133,64 @@ export function CatalogSection() {
     }
   };
   return (
-    <div data-catalog>
+    <div className="min-w-0" data-catalog>
       <div className="mb-2">
         <div className="text-label text-fg">Catalog</div>
-        <div className="max-w-4xl text-[12px] text-muted">Ready-made specialists: a role card, the skills it relies on and a suggested model. When the lead needs a kind of work none of your agents is suited to, it asks you who should do it and offers these beside your own agents. Nothing here is on by default, and a specialist is loaded into the one run that uses it.</div>
+        <div className="max-w-4xl text-[12px] text-muted">Ready-made specialists: a role card, the skills it relies on and a suggested model. When the lead needs a kind of work none of your agents is suited to, it asks you who should do it and offers these beside your own agents. Nothing here is on by default; turning a pack on asks which of its specialists you want, and a specialist is loaded only into the run that uses it.</div>
       </div>
       {packs === null ? null : (
         <Card className="divide-y divide-border overflow-hidden">
-          {packs.map((p) => (
-            <div key={p.name} data-pack={p.name} data-enabled={p.enabled ? "true" : "false"}>
-              <div className="flex min-h-12 items-center gap-3 px-3 py-2">
-                <button type="button" aria-label="specialists" className="flex h-6 w-6 shrink-0 items-center justify-center rounded-sm text-dim hover:bg-surface-2 hover:text-fg" onClick={() => setOpen((o) => ({ ...o, [p.name]: !o[p.name] }))}>{open[p.name] ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}</button>
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2 text-[13px] font-medium text-fg">{p.title}<span className="num text-[12px] font-normal text-dim">{p.specialists.length} specialist{p.specialists.length === 1 ? "" : "s"} · {p.skills.length} skill{p.skills.length === 1 ? "" : "s"}</span>
-                    {p.scoped ? <span className="rounded-sm border border-accent/60 px-1 text-[11px] font-normal text-accent">tests a running system</span> : null}{!p.builtin ? <span className="rounded-sm border border-border px-1 text-[11px] font-normal text-muted">imported</span> : null}</div>
-                  <div className="text-[12px] leading-[18px] text-muted">{p.description}</div>
-                  {p.notice || p.source ? <div className="text-[11.5px] leading-4 text-dim">{p.notice || `from ${p.source}`}{p.license ? ` · ${p.license}` : ""}</div> : null}
-                  {p.error ? <div className="text-[12px] text-danger">{p.error}</div> : null}
+          {packs.map((p) => {
+            const on = p.on ?? p.specialists.filter((x) => x.enabled).length;
+            return (
+              <div key={p.name} className="min-w-0" data-pack={p.name} data-enabled={p.enabled ? "true" : "false"} data-on={on}>
+                <div className="flex min-h-12 items-start gap-3 px-3 py-2">
+                  <button type="button" aria-label="specialists" aria-expanded={!!open[p.name]} className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-sm text-dim hover:bg-surface-2 hover:text-fg" onClick={() => setOpen((o) => ({ ...o, [p.name]: !o[p.name] }))}>{open[p.name] ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}</button>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[13px] font-medium text-fg">{p.title}
+                      <span className="num text-[12px] font-normal text-dim" data-pack-count>{p.enabled && on < p.specialists.length ? `${on} of ${p.specialists.length} specialists on` : `${p.specialists.length} specialist${p.specialists.length === 1 ? "" : "s"}`} · {p.skills.length} skill{p.skills.length === 1 ? "" : "s"}</span>
+                      {p.scoped ? <span className="rounded-sm border border-accent/60 px-1 text-[11px] font-normal text-accent">tests a running system</span> : null}{!p.builtin ? <span className="rounded-sm border border-border px-1 text-[11px] font-normal text-muted">imported</span> : null}</div>
+                    <div className="break-words text-[12px] leading-[18px] text-muted">{p.description}</div>
+                    {p.notice || p.source ? <div className="break-words text-[11.5px] leading-4 text-dim">{p.notice || `from ${p.source}`}{p.license ? ` · ${p.license}` : ""}</div> : null}
+                    {sayBudget(p.budget) ? <div className="text-[11.5px] leading-4 text-dim" data-pack-budget>Each run of one of its specialists may use {sayBudget(p.budget)}, then it asks you.</div> : null}
+                    {p.error ? <div className="text-[12px] text-danger">{p.error}</div> : null}
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1 pt-0.5">
+                    {p.enabled ? <Button size="xs" variant="ghost" onClick={() => setChoose(p)} data-pack-choose={p.name}>choose</Button> : null}
+                    {!p.builtin ? <Button size="xs" variant="ghost" className="hover:text-danger" onClick={() => catalogApi.remove(p.name).then(reload).catch((e) => toast.error(String(e.message)))}>remove</Button> : null}
+                    <span data-pack-switch={p.name}><Switch checked={p.enabled} onChange={(v) => (v ? setChoose(p) : set(p, false))} /></span>
+                  </div>
                 </div>
-                {!p.builtin ? <Button size="xs" variant="ghost" className="hover:text-danger" onClick={() => catalogApi.remove(p.name).then(reload).catch((e) => toast.error(String(e.message)))}>remove</Button> : null}
-                <span data-pack-switch={p.name}><Switch checked={p.enabled} onChange={(v) => toggle(p, v)} /></span>
+                {open[p.name] ? (
+                  <div className="border-t border-border bg-surface-2/50" data-pack-list={p.name}>
+                    {p.specialists.map((x) => (
+                      <div key={x.id} className={cn("grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-3 border-b border-border px-3 py-2 pl-12 last:border-b-0", p.enabled && !x.enabled && "opacity-60")} data-specialist={x.id} data-specialist-on={x.enabled ? "true" : "false"}>
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-baseline gap-x-2 text-[12.5px]"><span className="font-medium text-fg">{x.title}</span><span className="text-[11.5px] text-dim">{x.roles.join(" · ")}</span></div>
+                          <div className="break-words text-[12px] leading-[18px] text-muted" data-specialist-summary>{x.summary || x.description}</div>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <Button size="xs" variant="ghost" onClick={() => setView(x.id)}>read its card</Button>
+                          {p.enabled ? <span data-specialist-switch={x.id}><Switch checked={!!x.enabled} onChange={(v) => flip(p, x.name, v)} /></span> : null}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
               </div>
-              {open[p.name] ? (
-                <div className="border-t border-border bg-surface-2/50">
-                  {p.specialists.map((s) => (
-                    <div key={s.id} className={cn("flex min-h-9 items-center gap-3 border-b border-border px-3 py-1 pl-12 text-[12.5px] last:border-b-0")} data-specialist={s.id}>
-                      <span className="w-[190px] shrink-0 truncate font-medium text-fg">{s.title}</span>
-                      <span className="min-w-0 flex-1 truncate text-muted" title={s.description}>{s.description}</span>
-                      <span className="hidden w-[150px] shrink-0 truncate text-meta lg:block">{s.roles.join(", ")}</span>
-                      <span className="hidden w-[170px] shrink-0 truncate text-meta xl:block" title={s.skills.join(", ")}>{s.skills.length ? s.skills.join(", ") : "no skills"}</span>
-                      <Button size="xs" variant="ghost" onClick={() => setView(s.id)}>read its card</Button>
-                    </div>
-                  ))}
-                </div>
-              ) : null}
-            </div>
-          ))}
+            );
+          })}
           {!packs.length ? <EmptyState className="min-h-[100px]" title="No packs" /> : null}
           <div className="flex flex-wrap items-center gap-2 px-3 py-2" data-catalog-import>
             <span className="text-[12.5px] text-fg">Import a pack</span>
-            <Input value={source} onChange={(e) => setSource(e.target.value)} placeholder="a git URL, or a folder on the hub" className="h-7 min-w-[260px] flex-1 mono" onKeyDown={(e) => { if (e.key === "Enter" && source.trim()) importPack(); }} />
+            <Input value={source} onChange={(e) => setSource(e.target.value)} placeholder="a git URL, or a folder on the hub" className="h-7 min-w-[220px] flex-1 mono" onKeyDown={(e) => { if (e.key === "Enter" && source.trim()) importPack(); }} />
             <Button size="sm" variant="secondary" disabled={!source.trim() || busy} onClick={importPack}>Import</Button>
-            <span className="basis-full text-[11.5px] leading-4 text-dim">Any repository laid out as <span className="mono">agents/*.md</span> (role cards with front matter) and, optionally, <span className="mono">skills/*/SKILL.md</span>: the formats Claude Code subagents, Agent Skills and ECC use. Read what you import; a role card is instructions an agent will follow.</span>
+            <span className="basis-full break-words text-[11.5px] leading-4 text-dim">Any repository laid out as <span className="mono">agents/*.md</span> (role cards with front matter) and, optionally, <span className="mono">skills/*/SKILL.md</span>: the formats Claude Code subagents, Agent Skills and ECC use. Read what you import; a role card is instructions an agent will follow.</span>
           </div>
         </Card>
       )}
       <SpecialistDialog id={view} onClose={() => setView(null)} />
+      <ChooseDialog pack={choose} onClose={() => setChoose(null)} onSave={async (p, names) => { await set(p, true, names); setChoose(null); }} />
     </div>
   );
 }

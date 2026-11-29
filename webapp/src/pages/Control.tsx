@@ -7,6 +7,7 @@ import { useStore } from "@/lib/store";
 import type { Plan, ProjectSettings, Subscription, Task } from "@/lib/types";
 import { age, agentLabel, cn, isLive, isSide, isTerminal, loudAttention, roleOf, sessionOf } from "@/lib/utils";
 import { AgentDot, EmptyState, PageHeader } from "@/components/bits";
+import { BudgetFields, budgetOf, budgetText, sayBudget, type BudgetText } from "@/components/Budget";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Dialog, DialogBody, DialogContent, DialogFooter, DialogHeader } from "@/components/ui/dialog";
@@ -61,12 +62,25 @@ function ProjectDialog({ name, open, onOpenChange, onDelete }: { name: string | 
   const [profile, setProfile] = useState<string>(NO_PROFILE);
   const [settings, setSettings] = useState<ProjectSettings | null>(null);
   const [syncing, setSyncing] = useState(false);
+  const [budget, setBudget] = useState<BudgetText>({ turns: "", tokens: "" });
   const onProfile = useCallback((v: string) => { setProfile(v); loadProjects(); }, [loadProjects]);
   useEffect(() => {
     if (!open || !name) return;
     setSettings(null);
-    api.projectSettings(name).then(setSettings).catch(() => undefined);
+    api.projectSettings(name).then((s) => { setSettings(s); setBudget(budgetText(s.budget)); }).catch(() => undefined);
   }, [open, name]);
+  const saveBudget = async () => {
+    if (!name || !settings) return;
+    const { budget: b, error } = budgetOf(budget);
+    if (error) { toast.error(error); return; }
+    if ((b.turns || 0) === (settings.budget?.turns || 0) && (b.tokens || 0) === (settings.budget?.tokens || 0)) return;
+    try {
+      setSettings(await api.setProjectSettings(name, { budget: b }));
+      toast(sayBudget(b) ? `Each run of ${name} may use ${sayBudget(b)}` : `${name} has no budget of its own`);
+    } catch (e) {
+      toast.error(String((e as Error).message));
+    }
+  };
   if (!name) return null;
   const proj = projects[name];
   const copy = proj?.local || null;
@@ -114,6 +128,13 @@ function ProjectDialog({ name, open, onOpenChange, onDelete }: { name: string | 
                   options={[{ value: "craft", label: "Craft", hint: "minimal code, real tests, a Changed / Tested / Deferred handoff" }, { value: "off", label: "Off" }]} />
                 <Select value={settings?.ruleset_intensity || "standard"} onChange={(v) => setRuleset({ ruleset_intensity: v })}
                   options={[{ value: "standard", label: "standard" }, { value: "strict", label: "strict" }]} className={cn(settings?.ruleset === "off" && "pointer-events-none opacity-60")} />
+              </div>
+            </div>
+            <div data-project-budget>
+              <Label hint="then it stops and asks you">Budget of each run</Label>
+              <BudgetFields value={budget} onChange={setBudget} onCommit={saveBudget} placeholder={settings?.budget_default} />
+              <div className="mt-1 text-[11.5px] leading-4 text-dim">
+                {sayBudget(settings?.budget_default) ? `Empty fields use the app's budget (${sayBudget(settings?.budget_default)}).` : "Empty means no limit. The app-wide budget is under Profiles."} A lead can give a run less, never more.
               </div>
             </div>
             <div>
@@ -324,7 +345,7 @@ export default function ControlPage() {
               <span className="num text-meta">{running} at work</span>
             </nav>
           )} />
-        <div className="grid gap-10">
+        <div className="grid grid-cols-[minmax(0,1fr)] gap-10">
           <section id="projects"><ProjectsSection /></section>
           <section id="connections" className="grid gap-6"><div id="subscriptions"><SubscriptionsSection /></div><EndpointsAndHarnesses /></section>
           <section id="profiles"><ProfilesSection /></section>

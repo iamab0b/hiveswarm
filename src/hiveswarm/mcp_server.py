@@ -228,7 +228,8 @@ def hm_add_tasks(project: str, tasks: list[dict[str, Any]]) -> dict[str, Any]:
     same base commit, so they must not depend on each other. The acceptance command runs in a clean container checkout
     (python 3.12+pytest, node 22, rust, C/C++; it must install its own dependencies, e.g. "npm ci && npm test").
     Optional per task: "issue": "ORB-12" makes it a run of that issue (without it the task gets an issue of its own),
-    "specialist": "core/code-reviewer" has the agent work as that specialist from the catalog (hm_specialists).
+    "specialist": "core/code-reviewer" has the agent work as that specialist from the catalog (hm_specialists),
+    "budget": {"turns": 30, "tokens": 2000000} gives the run less than the configured budget (never more).
     Returns the task ids and the issue each one runs."""
     ids = []
     issues: list[str | None] = []
@@ -238,7 +239,8 @@ def hm_add_tasks(project: str, tasks: list[dict[str, Any]]) -> dict[str, Any]:
             continue
         r = _post("/tasks", {"project": project, "spec": spec, "acceptance": t.get("acceptance") or None,
                              "agent": t.get("agent") or None, "origin": ORIGIN or None,
-                             "issue": t.get("issue") or None, "specialist": t.get("specialist") or None})
+                             "issue": t.get("issue") or None, "specialist": t.get("specialist") or None,
+                             "budget": t.get("budget") or None})
         ids.append(r["id"])
         issues.append(r.get("issue"))
     return {"ids": ids, "count": len(ids), "issues": issues}
@@ -332,7 +334,7 @@ def hm_wait(task_ids: list[str], timeout_seconds: int = 120, stop_on_attention: 
             if t["state"] not in ("done", "failed", "abandoned"):
                 pending = True
             att = r.get("attention")
-            if att and att.get("kind") in ("question", "permission", "input", "usage_limit", "directive", "stalled"):
+            if att and att.get("kind") in ("question", "permission", "input", "usage_limit", "budget", "directive", "stalled"):
                 out[tid]["attention"] = att
                 if att.get("kind") in ("directive", "stalled"):
                     # a standing-order flag interrupts the wait once; afterwards it is still listed but the lead
@@ -500,8 +502,9 @@ def hm_briefs(project: str) -> list[dict[str, Any]]:
 @tool()
 def hm_retry(task_id: str, spec: str | None = None, acceptance: str | None = None) -> dict[str, Any]:
     """Retry a failed/abandoned task (optionally with an amended spec or acceptance), or reopen an ended session
-    (a Claude Code session resumes with its previous context and files; spec becomes the new instruction)."""
-    return _post(f"/tasks/{task_id}/retry", {"spec": spec, "acceptance": acceptance})
+    (a Claude Code session resumes with its previous context and files; spec becomes the new instruction). A run
+    that stopped at its budget starts with the same budget: a larger one is the human's to give."""
+    return _post(f"/tasks/{task_id}/retry", {"spec": spec, "acceptance": acceptance, "by": ACTOR})
 
 
 @tool()
@@ -521,15 +524,17 @@ def hm_delete(task_id: str) -> dict[str, Any]:
 @tool()
 def hm_new_session(project: str, prompt: str, agent: str = "claude_code", permission_mode: str = "auto",
                    acceptance: str | None = None, count: int = 1, issue: str | None = None,
-                   specialist: str | None = None) -> dict[str, Any]:
+                   specialist: str | None = None, budget: dict[str, Any] | None = None) -> dict[str, Any]:
     """Open interactive agent session(s) in their own tmux terminal on a worker machine. The human can watch and steer
     them in the TUI; so can you (hm_send / hm_approve / hm_deny / hm_answer / hm_finish). permission_mode:
     auto (low-risk actions approved automatically, risky ones and questions come to the inbox), acceptEdits, bypass.
     count > 1 opens several copies of the same prompt (parallel attempts). `issue` makes it a run of that issue;
-    `specialist` has it work as a specialist from the catalog. Returns the session ids."""
+    `specialist` has it work as a specialist from the catalog; `budget` ({"turns": 20, "tokens": 2000000}) gives it
+    less than the configured budget (never more). A session that reaches its budget waits for the human: you cannot
+    send it on (hm_wait reports it as attention kind "budget"). Returns the session ids."""
     r = _post("/sessions", {"project": project, "spec": prompt, "agent": agent, "permission_mode": permission_mode,
                             "acceptance": acceptance, "count": max(1, min(count, 12)), "origin": ORIGIN or None,
-                            "issue": issue or None, "specialist": specialist or None})
+                            "issue": issue or None, "specialist": specialist or None, "budget": budget or None})
     return {"ids": r.get("ids") or [r.get("id")]}
 
 
@@ -549,29 +554,29 @@ def hm_inbox() -> list[dict[str, Any]]:
 @tool()
 def hm_send(session_id: str, text: str) -> dict[str, Any]:
     """Send a message (an instruction or a free-text answer) to a live session."""
-    return _post(f"/sessions/{session_id}/send", {"text": text})
+    return _post(f"/sessions/{session_id}/send", {"text": text, "by": ACTOR})
 
 
 @tool()
 def hm_approve(session_id: str) -> dict[str, Any]:
     """Approve the action a session is asking permission for. Check hm_inbox first and think about the risk."""
-    return _post(f"/sessions/{session_id}/answer", {"choice": "approve"})
+    return _post(f"/sessions/{session_id}/answer", {"choice": "approve", "by": ACTOR})
 
 
 @tool()
 def hm_deny(session_id: str, message: str | None = None) -> dict[str, Any]:
     """Deny the action a session is asking permission for, optionally telling it what to do instead."""
     if message:
-        return _post(f"/sessions/{session_id}/answer", {"choice": "text", "text": message})
-    return _post(f"/sessions/{session_id}/answer", {"choice": "deny"})
+        return _post(f"/sessions/{session_id}/answer", {"choice": "text", "text": message, "by": ACTOR})
+    return _post(f"/sessions/{session_id}/answer", {"choice": "deny", "by": ACTOR})
 
 
 @tool()
 def hm_answer(session_id: str, option: int | None = None, text: str | None = None) -> dict[str, Any]:
     """Answer a session's multiple-choice question by option number (1-based) or with free text."""
     if option is not None:
-        return _post(f"/sessions/{session_id}/answer", {"choice": str(option)})
-    return _post(f"/sessions/{session_id}/answer", {"choice": "text", "text": text or ""})
+        return _post(f"/sessions/{session_id}/answer", {"choice": str(option), "by": ACTOR})
+    return _post(f"/sessions/{session_id}/answer", {"choice": "text", "text": text or "", "by": ACTOR})
 
 
 @tool()
@@ -617,7 +622,7 @@ def hm_clear_flag(task_id: str, kind: str | None = None) -> dict[str, Any]:
 def hm_continue(session_id: str, agent: str = "codex", permission_mode: str | None = None) -> dict[str, Any]:
     """Hand a session over to another agent (e.g. after a usage limit): its worktree is saved, the new agent starts
     from those changes with a summary of what happened, and the old session closes."""
-    return _post(f"/sessions/{session_id}/continue", {"agent": agent, "permission_mode": permission_mode})
+    return _post(f"/sessions/{session_id}/continue", {"agent": agent, "permission_mode": permission_mode, "by": ACTOR})
 
 
 @tool(advisor=True)
@@ -684,9 +689,12 @@ def hm_issues(project: str | None = None, status: str | None = None, q: str | No
 
 @tool(advisor=True, worker=True)
 def hm_issue(key: str) -> dict[str, Any]:
-    """One issue in full: its text, acceptance command, relations, sub-issues, runs and the comments on it."""
+    """One issue in full: its text, acceptance command, relations, sub-issues, runs and the comments on it. A
+    finished issue also carries `recap`: who did it, what changed and how it was checked, in a few lines."""
     i = _get(f"/issues/{key}")
     out = _issue_row(i)
+    if i.get("recap"):
+        out["recap"] = i["recap"]
     out.update({"description": i.get("description") or "", "acceptance": i.get("acceptance"), "owner": i.get("owner"),
                 "specialist": i.get("specialist"), "estimate": i.get("estimate"), "goal": (i.get("goal") or {}).get("name"),
                 "wave": (i.get("wave") or {}).get("name"),
@@ -769,18 +777,34 @@ def hm_release(key: str, note: str = "") -> dict[str, Any]:
 
 @tool()
 def hm_delegate(key: str, agent: str | None = None, interactive: bool = False, specialist: str | None = None,
-                note: str = "") -> dict[str, Any]:
+                note: str = "", budget: dict[str, Any] | None = None) -> dict[str, Any]:
     """Give an issue to an agent: starts a run whose brief is the issue (title, text, acceptance, recent comments).
     agent: an agent id or harness (the router picks when you name none). interactive=True opens it as a session in
-    its own terminal. specialist: a catalog specialist to work as (hm_specialists). Returns the run's id for hm_wait."""
-    return _post(f"/issues/{key}/start", {"agent": agent, "interactive": interactive, "specialist": specialist, "note": note, "actor": ACTOR})
+    its own terminal. specialist: a catalog specialist to work as (hm_specialists). budget ({"turns": 30,
+    "tokens": 2000000}) gives the run less than the configured budget, never more. Returns the run's id for hm_wait."""
+    return _post(f"/issues/{key}/start", {"agent": agent, "interactive": interactive, "specialist": specialist, "note": note, "actor": ACTOR,
+                                          "budget": budget or None})
 
 
 @tool(advisor=True)
 def hm_triage_list(project: str | None = None) -> list[dict[str, Any]]:
     """What waits in triage: work that agents filed or deferred and nobody has accepted yet."""
-    return [{**_issue_row(i), "filed_by": i.get("created_by"), "source": i.get("source"), "text": (i.get("description") or "")[:400]}
+    return [{**_issue_row(i), "filed_by": i.get("created_by"), "source": i.get("source"), "text": (i.get("description") or "")[:400],
+             "suggested": {k: v for k, v in (i.get("suggestion") or {}).items() if k in ("by", "action", "priority", "labels", "duplicate_of", "note", "similar") and v}}
             for i in (_get("/issues", project=project, status="triage") or {}).get("issues", [])]
+
+
+@tool(advisor=True)
+def hm_triage_suggest(key: str, action: str = "accept", priority: str | None = None, labels: list[str] | None = None,
+                      duplicate_of: str | None = None, note: str = "") -> dict[str, Any]:
+    """The first pass over an issue in triage: say what should happen to it, without doing it. action is accept
+    (with a priority: urgent, high, medium, low; and labels), decline, or duplicate (duplicate_of the issue it
+    repeats). note is one line of why. The human sees it beside the issue and carries it out with one key. Read the
+    issue (hm_issue) and what is already open (hm_issues) first; `suggested.similar` in hm_triage_list names issues
+    with close wording. If the project lets its lead decide, the result says `applied`."""
+    r = _post(f"/issues/{key}/suggest", {"action": action, "priority": priority, "labels": labels, "duplicate_of": duplicate_of, "note": note,
+                                         "actor": ACTOR})
+    return {**_issue_row(r), "applied": bool(r.get("applied")), "suggested": {k: v for k, v in (r.get("suggestion") or {}).items() if k in ("action", "priority", "labels", "duplicate_of", "note") and v}}
 
 
 @tool(advisor=True)
@@ -906,8 +930,8 @@ def hm_reviews(project: str | None = None) -> list[dict[str, Any]]:
 @tool(advisor=True)
 def hm_specialists(role: str | None = None, q: str | None = None, project: str | None = None) -> list[dict[str, Any]]:
     """The catalog's specialists: ready-made role cards with skills (a code reviewer, a test engineer, a security
-    reviewer, a product manager …). Each says which pack it is in and whether that pack is turned on; only
-    specialists of a pack that is on can be used. role filters by kind of work (review, testing, security, planning,
+    reviewer, a product manager …). Each says which pack it is in and whether it is turned on (`enabled`); only
+    those can be used. role filters by kind of work (review, testing, security, planning,
     architecture, frontend, backend, docs, devops, data, product)."""
     return (_get("/catalog/specialists", role=role, q=q, project=project) or {}).get("specialists", [])
 

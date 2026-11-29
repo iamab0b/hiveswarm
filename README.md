@@ -24,9 +24,10 @@ You already pay for several coding agents. Hiveswarm makes them one team:
 - **A profile per project.** Name which model leads and which ones code, with lanes per coder; one profile is the default for new projects. Once a project has started its profile stays and only its lane counts change. The app writes the agent tables a profile needs into `worker.toml` and the worker picks them up live.
 - **Standing orders keep agents honest.** A rule you set — "never copy from repos we can't license", "run the tests before every commit" — sits at the top of every prompt, is re-injected on a cadence (through hooks for Claude Code, typed in for the others), and is audited: a likely violation is flagged on the agent's tile and to the lead.
 - **Every agent works to one standard.** The Craft ruleset (understand first, a production-code ladder adapted from Ponytail, tests required but not excess, a Changed / Tested / Deferred handoff) goes into every prompt and session. Hiveswarm reads the handoff back: deferred shortcuts land in a ledger, and code that changed with no test touched or run is flagged `untested` and cannot merge until someone looks.
-- **Any harness, any API.** Six agent CLIs are built in; any [Agent Client Protocol](https://agentclientprotocol.com) agent or any command line becomes a harness with a few lines of config, and gets a terminal tile like the rest. A named API endpoint (OpenRouter, a local model server, anything that speaks the OpenAI or Anthropic format) can sit behind any of them. The chat agent, the lead and every coder are defined the same way: harness, model, effort, endpoint, context length. Details in [docs/connections.md](docs/connections.md).
+- **Any harness, any API.** Six agent CLIs are built in; any [Agent Client Protocol](https://agentclientprotocol.com) agent or any command line becomes a harness with a few lines of config, and gets a terminal tile like the rest. An agent from the ACP registry is one click: Hiveswarm installs it and declares it. A named API endpoint (OpenRouter, a local model server, anything that speaks the OpenAI or Anthropic format) can sit behind any of them. The chat agent, the lead and every coder are defined the same way: harness, model, effort, endpoint, context length. Details in [docs/connections.md](docs/connections.md).
 - **A tracker the agents work from.** Issues, triage, goals, waves, pages and mail are built in, in the spirit of Linear and Plane, and agents are its main users: the lead plans into it, coders pick up from it and file what they find, and every run is recorded on its issue. You read and steer the same thing on the Work tab: an inbox, a triage queue, lists and boards, reviews. Details in [docs/work.md](docs/work.md).
-- **Specialists when you want them.** A catalog of role cards and skills (planning, review, tests, languages, security review, a product team, and scoped security testing of your own system) that a lead can staff a run with. Nothing is on until you turn it on, and a specialist is loaded into one run only. Details in [docs/catalog.md](docs/catalog.md).
+- **Specialists when you want them.** A catalog of role cards and skills (planning, review, tests, languages, security review, a product team, and scoped security testing of your own system) that a lead can staff a run with. Nothing is on until you turn it on, you choose which specialists of a pack are on, and a specialist is loaded into one run only. Details in [docs/catalog.md](docs/catalog.md).
+- **A budget per run.** Say how many turns and tokens a run may use, for everything, a project, one coder or one run. At its budget a session stops and asks you; no agent can wave it on. Details in [docs/budgets.md](docs/budgets.md).
 - **Everything else is one tab away.** Control holds the projects, the connections (sign-ins, API endpoints, harnesses), the profiles, the catalog, the agents and how many lanes each runs, and what they have been doing.
 - **Your machines, your keys.** Hiveswarm runs on one laptop, or a hub that holds the repos plus any number of workers that run the agent CLIs. Classification uses any OpenAI-compatible endpoint, a model you run yourself, or a built-in mock. Nothing leaves your machines except what the agents and the classifier you chose send.
 
@@ -40,9 +41,9 @@ Download the installer for your machine from the latest release and open it. On 
 
 ![Hiveswarm Desktop starting the engine for the first time](docs/screenshots/40-desktop-boot.png)
 
-You need, in the environment where the engine runs (WSL2 on Windows):
+You need, in the environment where the engine runs (WSL2 on Windows, the machine itself on Linux and macOS):
 
-- Python 3.11+ with `venv` (`sudo apt install python3 python3-venv`), git, tmux
+- git and tmux, and Python 3.11+ with `venv`. WSL2 and Linux: `sudo apt install -y python3 python3-venv git tmux`. macOS: `xcode-select --install` and `brew install tmux`; the app brings its own Python when the Mac has none new enough ([docs/desktop.md](docs/desktop.md#macos) has the first start on a Mac, which macOS asks about once)
 - at least one agent CLI signed in: [Claude Code](https://docs.claude.com/en/docs/claude-code) (`claude`), [Codex](https://github.com/openai/codex) (`codex`), [Cursor](https://cursor.com/cli) (`cursor-agent`) or [Gemini CLI](https://github.com/google-gemini/gemini-cli) (`gemini`); or any other agent declared as a harness ([docs/connections.md](docs/connections.md))
 
 The app keeps the swarm running while its window is open (or in the tray), stops it when you quit, and can start at sign-in. `hm` is on your PATH afterwards (`~/.local/bin/hm`) for the commands below. Details, settings and troubleshooting: [docs/desktop.md](docs/desktop.md).
@@ -50,12 +51,12 @@ The app keeps the swarm running while its window is open (or in the tray), stops
 ### The engine only (hubs, servers, the CLI)
 
 ```bash
-pip install --user ./hiveswarm-0.5.0-py3-none-any.whl
+pip install --user ./hiveswarm-0.5.1-py3-none-any.whl
 hm init --project myapp --repo ~/code/myapp
 hm up
 ```
 
-`hm init` writes `~/.hiveswarm/config.toml` and `worker.toml`, detects the agents on your PATH and registers your first project (or creates an empty repo for it). `hm up` runs the decide service, the daemon, the worker and the web app in your terminal and opens http://127.0.0.1:7790. `pipx install ./hiveswarm-*.whl` and `uv tool install ./hiveswarm-*.whl` work the same way.
+`hm init` writes `~/.hiveswarm/config.toml` and `worker.toml`, detects the agents on your PATH and registers your first project (or creates an empty repo for it). `hm up` runs the decide service, the daemon, the worker and the web app in your terminal and opens http://127.0.0.1:7790. `pipx install ./hiveswarm-*.whl` and `uv tool install ./hiveswarm-*.whl` work the same way (on macOS use `uv tool install`: uv brings a Python new enough).
 
 ## First project
 
@@ -92,16 +93,18 @@ Try it without any agent installed: `pip install -e '.[dev]'` from a checkout an
 | ![Project settings](docs/screenshots/10-project-settings.png) A project's profile, ruleset, plan, standing orders and deferred ledger. | ![Light theme](docs/screenshots/11-workspace-light.png) A workspace in the light theme. |
 | ![Sidebar, shell, find](docs/screenshots/12-sidebar-shell-find.png) The sidebar, a shell of your own as a tile, and find in a terminal. | ![Inbox](docs/screenshots/13-work-inbox.png) The inbox: an agent's request answered from the Work tab. |
 | ![Issues](docs/screenshots/14-work-issues.png) A project's issues, each following its runs. | ![Board](docs/screenshots/15-work-board.png) The same as a board. |
-| ![Triage](docs/screenshots/16-work-triage.png) Triage: what agents filed, waiting for a yes or a no. | ![An issue](docs/screenshots/17-work-issue.png) An issue with its runs and activity. |
-| ![Reviews](docs/screenshots/18-work-reviews.png) Reviews: read the diff, merge or send back. | ![A goal](docs/screenshots/19-work-goal.png) A goal with milestones and updates. |
-| ![Connections](docs/screenshots/22-connections.png) Connections: sign-ins, API endpoints, harnesses. | ![Catalog](docs/screenshots/23-catalog.png) The catalog of specialists. |
+| ![Triage](docs/screenshots/16-work-triage.png) Triage: what agents filed, each with a suggestion, waiting for a yes or a no. | ![An issue](docs/screenshots/17-work-issue.png) An issue with its runs and activity. |
+| ![Reviews](docs/screenshots/18-work-reviews.png) Reviews: read the diff, merge or send back. | ![A split diff](docs/screenshots/26-split-diff.png) The same diff split: before on the left, after on the right. |
+| ![A goal](docs/screenshots/19-work-goal.png) A goal: its progress over time, milestones and updates. | ![A budget](docs/screenshots/27-budget.png) A session at its budget waits for you. |
+| ![Connections](docs/screenshots/22-connections.png) Connections: sign-ins, API endpoints, harnesses. | ![The registry](docs/screenshots/28-registry.png) Agents from the ACP registry, installed with one click. |
+| ![Catalog](docs/screenshots/23-catalog.png) The catalog of specialists, a pack open. | ![Choosing specialists](docs/screenshots/24-catalog-choose.png) Choosing which specialists of a pack are on. |
 
 Workspaces are switched from the keyboard (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>H</kbd> for Home, <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>1</kbd>…<kbd>9</kbd> for projects), from the sidebar (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>B</kbd>) or from the Control tab; [docs/terminals.md](docs/terminals.md) has every key.
 
 ## How it fits together
 
 ```
-                 ┌───────────────── hub (any Linux box) ─────────────────┐
+                 ┌────────────── hub (a Linux box or a Mac) ─────────────┐
   hm / app / MCP │  daemon (FastAPI + SQLite)  ◄──►  decide service       │
    ──────────────►  classify · route · verify · stats · sessions · orders │
                  │  the tracker: issues, triage, goals, waves, pages, mail │
@@ -118,7 +121,7 @@ Workspaces are switched from the keyboard (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd
 - **daemon** — the source of truth: tasks, attempts, sessions, directives, agent stats, and the tracker. Dispatches to workers, runs the verifier (Docker when available, otherwise the acceptance command in the worktree), merges branches.
 - **decide** — a small service in front of the classifier: caches answers, has a fallback, exposes `/decide` for classification, swarm sizing, the risk gate for session commands and standing-order audits. Backends: `openai`, `local`, `jev`, `mock`.
 - **worker** — polls the daemon, runs agents in worktrees of a mirror of the hub's repo, ships logs, hosts the chat agents, the leads and the interactive sessions in tmux and answers Claude Code hooks. One worker per machine that has agent CLIs; the hub can be the same machine.
-- **hm** — the CLI. `hm ui` serves the web app (bundled, no Node needed). `hiveswarm-mcp` is the MCP server the lead, the chat agent and every coder (or your own Claude Code, Cursor, Codex…) talk to: 71 tools from `hm_add_tasks` to `hm_issue_create`, 50 of them in the chat role and 17 in the role a coder gets for the length of its run.
+- **hm** — the CLI. `hm ui` serves the web app (bundled, no Node needed). `hiveswarm-mcp` is the MCP server the lead, the chat agent and every coder (or your own Claude Code, Cursor, Codex…) talk to: 72 tools from `hm_add_tasks` to `hm_issue_create`, 51 of them in the chat role and 17 in the role a coder gets for the length of its run.
 
 The full picture is in [docs/architecture.md](docs/architecture.md).
 
@@ -128,7 +131,7 @@ A hub that holds repositories and runs the daemon, plus a laptop that runs the a
 
 ```bash
 # hub: the wheel from the release
-pip install --user ./hiveswarm-0.5.0-py3-none-any.whl && hm init --project myapp --repo ~/repos/myapp
+pip install --user ./hiveswarm-0.5.1-py3-none-any.whl && hm init --project myapp --repo ~/repos/myapp
 # in ~/.hiveswarm/config.toml: [daemon] host = "0.0.0.0", hub_ssh = "you@hub"
 hiveswarm-decide & hiveswarm-daemon
 
@@ -144,10 +147,11 @@ With the hub configured, the desktop app starts only a worker and the app on the
 
 - [docs/terminals.md](docs/terminals.md) — the app: Home, a project's workspace and its tiles, the sidebar, shells, find, the keys, the Control tab
 - [docs/work.md](docs/work.md) — the tracker: issues that follow their runs, triage, the inbox, reviews, goals, waves, pages, mail, and the tools agents use on it
-- [docs/connections.md](docs/connections.md) — any harness and any API: endpoints, ACP agents and command lines as harnesses, agent definitions, routing by context length
-- [docs/catalog.md](docs/catalog.md) — packs of specialists, the staffing question, importing a pack, and the rules of scoped security testing
+- [docs/connections.md](docs/connections.md) — any harness and any API: endpoints, ACP agents and command lines as harnesses, installing an agent from the ACP registry, agent definitions, routing by context length
+- [docs/budgets.md](docs/budgets.md) — turn and token budgets: where one comes from, what happens at the limit, what is enforced on which harness
+- [docs/catalog.md](docs/catalog.md) — packs of specialists and choosing from them, the staffing question, importing a pack, and the rules of scoped security testing
 - [docs/chat.md](docs/chat.md) — the chat agent: chatting, starting a project, following and steering the lead
-- [docs/desktop.md](docs/desktop.md) — the desktop app: what it does on first run, settings, tray, troubleshooting
+- [docs/desktop.md](docs/desktop.md) — the desktop app on Windows, macOS and Linux: what it does on first run, settings, tray, troubleshooting
 - [docs/quickstart.md](docs/quickstart.md) — the engine-only single-machine path in detail, including sign-in and the first task
 - [docs/config.md](docs/config.md) — every key in `config.toml` and `worker.toml`
 - [docs/two-machines.md](docs/two-machines.md) — hub + workers, systemd units, a local model box, network diagnostics (`hm net`)
@@ -162,7 +166,7 @@ With the hub configured, the desktop app starts only a worker and the app on the
 
 ## Status
 
-Hiveswarm is alpha software, built and used by its author on a two-machine setup (a hub with the repositories, a laptop with the agents). The interfaces most likely to change are the worker config and the adapter contract; the daemon HTTP API is stable enough to build on but not versioned yet. See [CHANGELOG.md](CHANGELOG.md).
+Hiveswarm is alpha software, built and used by its author on a two-machine setup (a Linux hub with the repositories, a Windows laptop with the agents in WSL2). macOS is supported from 0.5.1 and is the newest of the three: it runs in CI, and has had the least use. The interfaces most likely to change are the worker config and the adapter contract; the daemon HTTP API is stable enough to build on but not versioned yet. See [CHANGELOG.md](CHANGELOG.md).
 
 ## Contributing
 

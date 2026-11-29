@@ -6,6 +6,7 @@ import { attentionLabel, cn } from "@/lib/utils";
 import { Button } from "./ui/button";
 import { Input } from "./ui/fields";
 import { act } from "./actions";
+import { parseCount, sayTokens } from "./Budget";
 
 /**
  * The one loud element of the app: a neutral panel with a 2 px accent rule (red for a high-risk approval),
@@ -22,6 +23,8 @@ export function AttentionPanel({ tid, att, compact, isSession = true, onContinue
   className?: string;
 }) {
   const [text, setText] = useState("");
+  // a session at its budget: how much more to give, as text; it starts at the limit that was reached (twice as much)
+  const [more, setMore] = useState(att.kind === "budget" && att.limit ? (att.part === "tokens" ? sayTokens(att.limit) : String(att.limit)) : "");
   const [busy, setBusy] = useState(false);
   const [showDetail, setShowDetail] = useState(false);
   const run = async (fn: () => Promise<void>) => {
@@ -84,6 +87,23 @@ export function AttentionPanel({ tid, att, compact, isSession = true, onContinue
             <Button size="sm" variant="secondary" type="submit" disabled={busy || !text.trim()}>Send</Button>
           </form>
           {onFinish ? <Button size="sm" variant="primary" onClick={onFinish}>Finish</Button> : null}
+        </div>
+      ) : null}
+
+      {att.kind === "budget" ? (
+        <div className="mt-2.5 flex flex-col gap-2" data-budget-panel={att.part || "turns"}>
+          <form className="flex flex-wrap items-center gap-2" onSubmit={(e) => {
+            e.preventDefault();
+            const n = parseCount(more);
+            if (n) run(() => act.giveBudget(tid, att.part || "turns", n, !!att.interrupted));
+          }}>
+            <Input value={more} onChange={(e) => setMore(e.target.value)} className={cn(inputCls, "w-24")} aria-label={`more ${att.part || "turns"}`} data-budget-more />
+            <Button size="sm" variant="primary" type="submit" disabled={busy || !parseCount(more)} data-budget-give>Give it that many more {att.part || "turns"}</Button>
+            {onFinish ? <Button size="sm" variant="secondary" onClick={onFinish}>Finish</Button> : null}
+          </form>
+          <div className="text-[12px] text-muted">
+            Until then nothing is approved for you and no agent can send it on{att.interrupted ? "; the turn it was in was stopped, and it carries on from there once it has more" : ""}. You still can: type in its terminal.
+          </div>
         </div>
       ) : null}
 

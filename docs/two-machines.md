@@ -7,7 +7,7 @@ Everything below also applies to one worker on the hub itself plus extra workers
 ## Hub
 
 ```bash
-pip install --user ./hiveswarm-0.5.0-py3-none-any.whl
+pip install --user ./hiveswarm-0.5.1-py3-none-any.whl
 hm init --project myapp --repo ~/repos/myapp
 ```
 

@@ -9,6 +9,7 @@ import { ago, useWork, work, type Goal } from "@/lib/work";
 import { EmptyState } from "../bits";
 import { Button } from "../ui/button";
 import { Card } from "../ui/card";
+import { ProgressGraph } from "./ProgressGraph";
 import { Input, Select, Textarea } from "../ui/fields";
 import { Markdown } from "../ui/markdown";
 import { Ghost, HEALTH_NAME, Health, Pick, ProgressBar } from "./bits";
@@ -101,7 +102,9 @@ export function GoalPage() {
             <div className="min-w-0">
               <button type="button" className="text-left text-[20px] font-semibold tracking-tight text-fg" onClick={() => ask("Name of the goal", g.name).then((v) => { if (v) change({ name: v }); })}>{g.name}</button>
               <button type="button" className="mt-1 block text-left text-[13px] text-muted hover:text-fg" onClick={() => ask("One line on what this goal is", g.summary, true).then((v) => { if (v !== null) change({ summary: v }); })}>{g.summary || "Add a one-line summary…"}</button>
-              <div className="mt-5 text-[12px] font-medium text-fg">Brief</div>
+              <div className="mt-5 mb-1.5 text-[12px] font-medium text-fg">Progress</div>
+              <ProgressGraph goalId={g.id} stamp={`${g.progress.total}.${g.progress.started}.${g.progress.done}.${g.target_date || ""}.${g.status}`} />
+              <div className="mt-6 text-[12px] font-medium text-fg">Brief</div>
               {editing ? (
                 <div className="mt-1.5"><Textarea value={brief} onChange={(e) => setBrief(e.target.value)} rows={12} autoFocus className="font-mono text-[12.5px]" data-goal-brief-edit />
                   <div className="mt-2 flex gap-2"><Button size="sm" variant="primary" onClick={() => { change({ description: brief }); setEditing(false); }}>Save</Button><Button size="sm" variant="ghost" onClick={() => setEditing(false)}>Cancel</Button></div></div>

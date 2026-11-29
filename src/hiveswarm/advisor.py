@@ -86,4 +86,6 @@ def brief_delivered(bid: str, via: str) -> None:
 
 
 def brief_text_for_lead(b: dict[str, Any]) -> str:
+    if b.get("created_by") == "tracker":   # the hub itself: new work in triage, not a change of course
+        return f"[From the tracker]\n{b['text'].strip()}"
     return f"[Brief from the human, through the chat agent]\n{b['text'].strip()}\n\nRead it, adjust the plan and the swarm, then call hm_resume(project) so new work can start."

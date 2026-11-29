@@ -10,7 +10,7 @@ import { Button } from "@/components/ui/button";
 import { Input, Select } from "@/components/ui/fields";
 import { IssueBrowser, IssueRow } from "@/components/work/IssueBrowser";
 import { IssueView } from "@/components/work/IssueView";
-import { IssueKey, StatusIcon, typingNow } from "@/components/work/bits";
+import { IssueKey, StatusIcon, SuggestionLine, suggestionText, typingNow } from "@/components/work/bits";
 
 /**
  * The Work tab: the tracker the agents plan and report in, for you to read and steer. This is the frame every page
@@ -206,7 +206,15 @@ export function TriagePage() {
   const { data: rules, reload: reloadRules } = useWork(() => work.rules(project), [project]);
   const list = useMemo(() => data || [], [data]);
   const [sel, setSel] = useState(0);
+  const [pass, setPass] = useState("suggest");
+  useEffect(() => { work.triagePass(project).then(setPass).catch(() => undefined); }, [project]);
   const selected = list[Math.min(sel, list.length - 1)];
+  /** Carry out what the first pass suggested for an issue. */
+  const asSuggested = (i: Issue | undefined) => {
+    if (!i?.suggestion) { if (i) toast(`Nothing was suggested for ${i.key}`); return; }
+    const said = suggestionText(i.suggestion);
+    work.applySuggestion(i.key).then(() => { toast(`${i.key}: ${said}`); reload(); }).catch((e) => toast.error(String(e.message)));
+  };
   const decide = async (i: Issue | undefined, action: string) => {
     if (!i) return;
     const body: Record<string, unknown> = { action };
@@ -235,6 +243,7 @@ export function TriagePage() {
       else if (e.key === "1") { e.preventDefault(); decide(selected, "accept"); }
       else if (e.key === "2") { e.preventDefault(); decide(selected, "decline"); }
       else if (e.key === "3") { e.preventDefault(); decide(selected, "duplicate"); }
+      else if (e.key.toLowerCase() === "y") { e.preventDefault(); asSuggested(selected); }
       else if (e.key.toLowerCase() === "h") { e.preventDefault(); decide(selected, "snooze"); }
     };
     window.addEventListener("keydown", onKey);
@@ -243,11 +252,14 @@ export function TriagePage() {
   }, [list.length, selected, peek]);
   useEffect(() => { if (peek && selected && peek !== selected.key) setPeek(selected.key); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [selected?.key]);
   return (
-    <div className="flex h-full min-h-0 flex-col" data-triage>
+    <div className="@container flex h-full min-h-0 flex-col" data-triage>
       <div className="flex h-11 shrink-0 items-center gap-2 border-b border-border px-4">
-        <span className="text-[13px] font-semibold text-fg">{project}<span className="ml-1.5 font-normal text-dim">triage</span></span><span className="num text-[13px] text-dim">{list.length}</span>
+        <span className="shrink-0 whitespace-nowrap text-[13px] font-semibold text-fg">{project}<span className="ml-1.5 font-normal text-dim">triage</span></span><span className="num text-[13px] text-dim">{list.length}</span>
         <span className="flex-1" />
-        <span className="flex items-center gap-3 text-[11px] text-dim"><span><kbd className="key">1</kbd> accept</span><span><kbd className="key">2</kbd> decline</span><span><kbd className="key">3</kbd> duplicate</span><span><kbd className="key">H</kbd> snooze</span><span><kbd className="key">Space</kbd> peek</span></span>
+        <span className="flex shrink-0 items-center gap-1.5 whitespace-nowrap text-[11.5px] text-dim" data-first-pass={pass}>first pass
+          <span className="w-[150px]"><Select value={pass} onChange={(m) => work.setTriagePass(project, m).then((v) => { setPass(v); toast(v === "off" ? "No first pass: issues wait as they were filed" : v === "decide" ? "The lead decides what it can; you see the rest" : "The lead suggests; you decide"); }).catch((e) => toast.error(String(e.message)))}
+            options={[{ value: "suggest", label: "lead suggests" }, { value: "decide", label: "lead decides" }, { value: "off", label: "off" }]} className="h-7 text-[12px]" /></span></span>
+        <span className="flex shrink-0 items-center gap-3 whitespace-nowrap text-[11px] text-dim @max-[1120px]:hidden" data-triage-keys><span><kbd className="key">Y</kbd> as suggested</span><span><kbd className="key">1</kbd> accept</span><span><kbd className="key">2</kbd> decline</span><span><kbd className="key">3</kbd> duplicate</span><span><kbd className="key">H</kbd> snooze</span><span><kbd className="key">Space</kbd> peek</span></span>
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto">
         {list.map((i, n) => (
@@ -257,7 +269,9 @@ export function TriagePage() {
             <button type="button" className="min-w-0 flex-1 text-left" onClick={() => nav(`/work/issue/${i.key}`)}>
               <div className="truncate text-[13px] text-fg">{i.title}</div>
               <div className="truncate text-[11.5px] text-dim">filed by {agentLabel(i.created_by)} {since(i.created_at)}{i.source ? ` · ${i.source === "deferred" ? "deferred by a run" : i.source}` : ""}</div>
+              {i.suggestion ? <SuggestionLine s={i.suggestion} /> : null}
             </button>
+            {i.suggestion ? <Button size="xs" variant="secondary" onClick={() => asSuggested(i)} data-as-suggested>As suggested</Button> : null}
             <Button size="xs" variant="primary" onClick={() => decide(i, "accept")} data-accept>Accept</Button>
             <Button size="xs" variant="secondary" onClick={() => decide(i, "decline")}>Decline</Button>
             <Button size="xs" variant="ghost" onClick={() => decide(i, "duplicate")}>Duplicate</Button>

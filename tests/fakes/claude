@@ -9,7 +9,8 @@ import json, os, sys, time, uuid, subprocess, re, select
 
 args = sys.argv[1:]
 opts = {"name": None, "permission-mode": "default", "settings": "{}", "model": None, "resume": None, "mcp-config": None,
-        "output-format": None, "effort": None, "append-system-prompt": None, "allowedTools": None, "disallowedTools": None}
+        "output-format": None, "effort": None, "append-system-prompt": None, "allowedTools": None, "disallowedTools": None,
+        "max-turns": None}
 prompt = ""
 headless = False
 i = 0
@@ -36,6 +37,12 @@ step = float(os.environ.get("FAKE_STEP", "0.8"))
 
 def say(text):
     print(text, flush=True)
+
+
+def usage_of(n=1000):
+    """What one model call used, the way Claude Code reports it: 1000 tokens a call, most of it cached input."""
+    return {"input_tokens": n // 10, "cache_read_input_tokens": n * 6 // 10, "cache_creation_input_tokens": n // 10,
+            "output_tokens": n - n // 10 - n * 6 // 10 - n // 10}
 
 
 def tlog(obj):
@@ -119,7 +126,9 @@ def assistant(text=None, tool=None, tool_input=None):
         content.append({"type": "tool_use", "id": "toolu_" + uuid.uuid4().hex[:8], "name": tool, "input": tool_input or {}})
         LAST_TOOL["name"], LAST_TOOL["input"] = tool, tool_input or {}
         say(f"  ⏺ {tool}({json.dumps(tool_input)[:90]})")
-    tlog({"type": "assistant", "uuid": uuid.uuid4().hex, "message": {"role": "assistant", "model": "claude-sonnet-5", "content": content}})
+    tlog({"type": "assistant", "uuid": uuid.uuid4().hex,
+          "message": {"id": "msg_" + uuid.uuid4().hex[:12], "role": "assistant", "model": "claude-sonnet-5", "content": content,
+                      "usage": usage_of()}})
     time.sleep(step)
 
 
@@ -146,8 +155,16 @@ def user(text):
         say(f"  ⓘ {ctx.splitlines()[0][:120]}")
 
 
+def read_code():
+    """add.py, or a starting point for it in a repository that has none yet (a project the chat agent just made)."""
+    try:
+        return open("add.py").read()
+    except FileNotFoundError:
+        return "def add(a, b):\n    return a + b\n"
+
+
 def edit_file(what):
-    src = open("add.py").read()
+    src = read_code()
     if what.lower().startswith("add subtract"):
         src += "\n\ndef subtract(a, b):\n    return a - b\n"
     elif what.lower().startswith("add docstring"):
@@ -179,8 +196,18 @@ if headless:
     steps = [("Read", {"file_path": os.getcwd() + "/add.py"}, open("add.py").read()),
              ("Edit", {"file_path": os.getcwd() + "/add.py", "old_string": "x", "new_string": "y"}, "The file has been updated."),
              ("Bash", {"command": "python3 -m pytest -q"}, "2 passed in 0.02s")]
-    for tool, tin, res in steps:
-        jout({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": tool, "input": tin}]}})
+    if "[long]" in prompt:  # a run that keeps reading, for the budget tests
+        steps = [steps[0]] * 60 + steps[1:]
+    limit = int(opts["max-turns"] or 0)
+    for n, (tool, tin, res) in enumerate(steps, 1):
+        if limit and n > limit:
+            print(json.dumps({"type": "result", "subtype": "error_max_turns", "is_error": True, "num_turns": limit, "duration_ms": 900,
+                              "total_cost_usd": 0.004, "usage": usage_of(1000 * limit), "result": ""}), flush=True)
+            sys.exit(1)
+        mid = "msg_" + uuid.uuid4().hex[:12]
+        # one model call is written as a line per content block, with the same id and usage
+        jout({"type": "assistant", "message": {"id": mid, "usage": usage_of(), "content": [{"type": "text", "text": f"Step {n}."}]}})
+        jout({"type": "assistant", "message": {"id": mid, "usage": usage_of(), "content": [{"type": "tool_use", "name": tool, "input": tin}]}})
         if tool == "Edit":
             hedit()
         jout({"type": "user", "message": {"content": [{"type": "tool_result", "content": res}]}})
@@ -372,7 +399,43 @@ if opts["mcp-config"] and MCP_ENV.get("HIVESWARM_ROLE") != "worker":
     sys.exit(0)
 
 assistant("Let me look at the code first.", "Read", {"file_path": os.path.join(os.getcwd(), "add.py")})
-tool_result(open("add.py").read())
+tool_result(read_code())
+
+if "[straight]" in prompt:
+    # a short first turn with nothing to approve or answer, then the prompt (for the budget tests)
+    edit_file("Add docstring")
+    assistant("Added a docstring.", "Edit", {"file_path": os.path.join(os.getcwd(), "add.py"), "old_string": "x", "new_string": "y"})
+    tool_result("The file has been updated.")
+    assistant("Done with the first part.")
+    hook("Stop", {"stop_hook_active": False})
+    say("\n> ")
+    while True:
+        r, _, _ = select.select([sys.stdin], [], [], 0.5)
+        if not r:
+            continue
+        line = sys.stdin.readline()
+        if not line:
+            break
+        text = line.replace("\x1b", "").strip()
+        if not text:
+            continue
+        user(text)
+        if text.lower() in ("exit", "/exit", "quit"):
+            break
+        if text.startswith("ask:"):
+            ok, _ = permission("Bash", {"command": text[4:].strip() or "ls"})
+            assistant("Ran it." if ok else "Not allowed; stopping.")
+        elif text.startswith("work:"):
+            for _ in range(int(text[5:].strip() or 6)):
+                assistant("Still at it.", "Bash", {"command": "echo step"})
+                tool_result("step")
+        else:
+            assistant(f"Okay: {text}")
+        hook("Stop", {"stop_hook_active": False})
+        say("\n> ")
+    hook("SessionEnd", {"reason": "prompt_input_exit"})
+    say("bye")
+    sys.exit(0)
 
 ok, _ = permission("Bash", {"command": "python3 -m pytest -q", "description": "Run the tests"})
 assistant(None, "Bash", {"command": "python3 -m pytest -q"})

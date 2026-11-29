@@ -205,6 +205,44 @@ def issue_triage(ref: str, b: TriageIn) -> dict[str, Any]:
     return _guard(tracker.triage, ref, b.action, _who(b.actor), b.status, b.priority, b.labels, b.goal, b.wave, b.delegate, b.of, b.reason, b.hours)
 
 
+class SuggestIn(BaseModel):
+    action: str = "accept"
+    priority: Any = None
+    labels: list[str] | None = None
+    duplicate_of: str | None = None
+    note: str = ""
+    actor: str | None = None
+
+
+@router.post("/issues/{ref}/suggest")
+def issue_suggest(ref: str, b: SuggestIn) -> dict[str, Any]:
+    """What should happen to an issue in triage, said without doing it (the lead's first pass)."""
+    return _guard(tracker.suggest, ref, _who(b.actor), b.action, b.priority, b.labels, b.duplicate_of, b.note)
+
+
+class ApplyIn(BaseModel):
+    actor: str | None = None
+
+
+@router.post("/issues/{ref}/suggestion/apply")
+def issue_suggestion_apply(ref: str, b: ApplyIn | None = None) -> dict[str, Any]:
+    return _guard(tracker.apply_suggestion, ref, _who(b.actor if b else None))
+
+
+class FirstPassIn(BaseModel):
+    mode: str
+
+
+@router.get("/projects/{name}/triage_pass")
+def triage_pass_get(name: str) -> dict[str, Any]:
+    return {"project": name, "mode": tracker.first_pass(name), "modes": list(tracker.FIRST_PASS)}
+
+
+@router.post("/projects/{name}/triage_pass")
+def triage_pass_set(name: str, b: FirstPassIn) -> dict[str, Any]:
+    return {"project": name, "mode": _guard(tracker.first_pass_set, name, b.mode)}
+
+
 class SubscribeIn(BaseModel):
     on: bool = True
 
@@ -221,6 +259,7 @@ class StartIn(BaseModel):
     note: str = ""
     permission_mode: str = "auto"
     actor: str | None = None
+    budget: dict[str, Any] | None = None  # {turns, tokens} for this run
 
 
 @router.post("/issues/{ref}/start")
@@ -261,15 +300,15 @@ def issue_start(ref: str, b: StartIn) -> dict[str, Any]:
         tracker.resolve_notifications(f"approval:{issue['id']}")
         r = app_mod.session_add(app_mod.SessionAdd(project=issue["project"], spec=spec, acceptance=issue.get("acceptance"),
                                                    agent=agent or "claude_code", permission_mode="ask", origin=actor,
-                                                   issue=issue["key"], specialist=specialist, approved=True))
+                                                   issue=issue["key"], specialist=specialist, approved=True, budget=b.budget))
         return {"ok": True, "issue": issue["key"], "run": r["id"], "kind": "session", "scoped": True}
     if b.interactive:
         r = app_mod.session_add(app_mod.SessionAdd(project=issue["project"], spec=spec, acceptance=issue.get("acceptance"),
                                                    agent=agent or "claude_code", permission_mode=b.permission_mode, origin=actor,
-                                                   issue=issue["key"], specialist=specialist or None))
+                                                   issue=issue["key"], specialist=specialist or None, budget=b.budget))
     else:
         r = app_mod.task_add(app_mod.TaskAdd(project=issue["project"], spec=spec, acceptance=issue.get("acceptance"), agent=agent or None,
-                                             origin=actor, issue=issue["key"], specialist=specialist or None))
+                                             origin=actor, issue=issue["key"], specialist=specialist or None, budget=b.budget))
     if b.agent and b.agent != issue.get("delegate"):
         tracker.update(issue["id"], actor, delegate=b.agent)
     return {"ok": True, "issue": issue["key"], "run": r["id"], "kind": "session" if b.interactive else "task"}
@@ -302,6 +341,11 @@ def goal_create(b: GoalIn) -> dict[str, Any]:
 @router.get("/goals/{gid}")
 def goal_get(gid: str, project: str | None = None) -> dict[str, Any]:
     return _guard(tracker.goal_get, gid, project)
+
+
+@router.get("/goals/{gid}/progress")
+def goal_progress(gid: str, project: str | None = None) -> dict[str, Any]:
+    return _guard(tracker.goal_progress, gid, project)
 
 
 @router.patch("/goals/{gid}")

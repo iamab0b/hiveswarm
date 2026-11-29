@@ -4,7 +4,7 @@ const assert = require("node:assert");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { Engine, shQuote, cleanPath } = require("../src/engine");
+const { Engine, shQuote, cleanPath, HM_PATH } = require("../src/engine");
 
 test("shell quoting survives single quotes", () => {
   assert.strictEqual(shQuote("it's"), `'it'\\''s'`);
@@ -20,6 +20,66 @@ test("argv goes through wsl.exe on Windows and a login shell elsewhere", () => {
   assert.deepStrictEqual(l.argv("hm --version"), { cmd: "bash", args: ["-lc", "hm --version"] });
   const custom = new Engine({ resourcesPath: "/x", logPath: null, settings: { shell: "zsh -lic" }, platform: "darwin" });
   assert.deepStrictEqual(custom.argv("x"), { cmd: "zsh", args: ["-lic", "x"] });
+});
+
+test("the PATH is read from the user's own shell (zsh on a Mac) while the scripts stay in bash", { skip: process.platform === "win32" }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hs-shell-"));
+  const fake = (name, body) => {
+    const p = path.join(dir, name);
+    fs.writeFileSync(p, `#!/bin/sh\nprintf '%s\\n' "$@" > '${dir}/${name}.args'\n${body}\n`, { mode: 0o755 });
+    return p;
+  };
+  const oldShell = process.env.SHELL;
+  try {
+    process.env.SHELL = fake("zsh", "printf '__HIVESWARM_PATH__/opt/homebrew/bin:/usr/bin:/opt/homebrew/bin__HIVESWARM_PATH__'");
+    const mac = new Engine({ resourcesPath: "/x", logPath: null, settings: {}, platform: "darwin" });
+    assert.deepStrictEqual(mac.userShell(), [path.join(dir, "zsh"), "zsh"]);
+    assert.strictEqual(await mac.captureUserPath(), "/opt/homebrew/bin:/usr/bin");
+    const args = fs.readFileSync(path.join(dir, "zsh.args"), "utf8").split("\n");
+    assert.strictEqual(args[0], "-lic", "a login, interactive shell: it reads .zprofile and .zshrc");
+    assert.ok(args[1].includes('"$PATH"'));
+    assert.deepStrictEqual(mac.argv("hm --version"), { cmd: "bash", args: ["-lc", "hm --version"] }, "everything else runs in bash");
+    assert.ok(mac.pre().startsWith("export PATH='/opt/homebrew/bin:/usr/bin':"), "with that PATH in front");
+
+    process.env.SHELL = fake("fish", "printf '__HIVESWARM_PATH__/usr/local/bin:/usr/bin__HIVESWARM_PATH__'");
+    assert.strictEqual(await mac.captureUserPath(), "/usr/local/bin:/usr/bin");
+    assert.ok(fs.readFileSync(path.join(dir, "fish.args"), "utf8").includes("string join : $PATH"), "fish keeps PATH as a list");
+
+    process.env.SHELL = "/bin/tcsh";
+    assert.deepStrictEqual(mac.userShell(), ["bash", "bash"], "a shell that would not run the script is not asked");
+
+    process.env.SHELL = fake("ksh", "exit 3");
+    await mac.captureUserPath();
+    assert.ok(mac.userPath === "" || mac.userPath.includes("/"), "a shell that prints nothing falls back to bash");
+
+    const forced = new Engine({ resourcesPath: "/x", logPath: null, settings: { shell: "zsh -lic" }, platform: "darwin" });
+    assert.deepStrictEqual(forced.argv("x", { shell: ["/bin/bash", "-lic"] }), { cmd: "zsh", args: ["-lic", "x"] }, "the Shell setting overrides all of it");
+    const win = new Engine({ resourcesPath: "/x", logPath: null, settings: {}, platform: "win32" });
+    assert.deepStrictEqual(win.userShell(), ["bash", "bash"], "in WSL the shell is bash");
+  } finally {
+    if (oldShell === undefined) delete process.env.SHELL;
+    else process.env.SHELL = oldShell;
+  }
+});
+
+test("Homebrew's directories are on the PATH, after the user's own", () => {
+  const i = HM_PATH.indexOf("$PATH");
+  assert.ok(i > 0 && HM_PATH.indexOf("/opt/homebrew/bin") > i && HM_PATH.indexOf("/opt/homebrew/sbin") > i);
+  assert.ok(HM_PATH.indexOf("$HOME/.hiveswarm/venv/bin") < i, "the engine's own hm still comes first");
+});
+
+test("missing tools come with the command that installs them on this system", async () => {
+  const mk = (platform, out) => {
+    const e = new Engine({ resourcesPath: "/x", logPath: null, settings: {}, platform });
+    e.run = async () => ({ code: 0, out });
+    return e;
+  };
+  assert.deepStrictEqual(await mk("linux", "").missingTools(), []);
+  assert.deepStrictEqual(await mk("win32", "MISSING:tmux\n").missingTools(), ["tmux is missing, so agents cannot have terminals: sudo apt install -y tmux"]);
+  const mac = await mk("darwin", "MISSING:tmux\nMISSING:clt\n").missingTools();
+  assert.strictEqual(mac.length, 2);
+  assert.ok(mac[0].includes("xcode-select --install") && mac[1].includes("brew install tmux"));
+  assert.ok((await mk("linux", "MISSING:git\n").missingTools())[0].includes("sudo apt install -y git"));
 });
 
 test("cleanPath drops Windows directories under WSL and duplicates", () => {
@@ -65,7 +125,8 @@ test("health reports false when nothing listens", async () => {
 
 // Full boot against a real wheel: installs into a scratch HOME, runs hm init and hm up, then stops. Linux only,
 // needs python3 and network for pip; skipped unless HIVESWARM_WHEEL_DIR points at a directory with the wheel.
-test("installs the engine from the wheel, initialises and starts the app", { skip: process.platform !== "linux" || !process.env.HIVESWARM_WHEEL_DIR, timeout: 15 * 60 * 1000 }, async () => {
+// Runs on Linux and on macOS (CI has a job for each): the same boot the app does on that system.
+test("installs the engine from the wheel, initialises and starts the app", { skip: process.platform === "win32" || !process.env.HIVESWARM_WHEEL_DIR, timeout: 15 * 60 * 1000 }, async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "hs-home-"));
   const res = fs.mkdtempSync(path.join(os.tmpdir(), "hs-res-"));
   fs.mkdirSync(path.join(res, "engine"));
@@ -78,7 +139,7 @@ test("installs the engine from the wheel, initialises and starts the app", { ski
   delete process.env.HIVESWARM_URL;
   delete process.env.HIVESWARM_TOKEN;
   const port = 17000 + Math.floor(Math.random() * 1000);
-  const e = new Engine({ resourcesPath: res, logPath: path.join(home, "engine.log"), settings: { port }, platform: "linux" });
+  const e = new Engine({ resourcesPath: res, logPath: path.join(home, "engine.log"), settings: { port }, platform: process.platform });
   e.on("log", (l) => process.stdout.write("  | " + l + "\n"));
   const ok = await e.start();
   assert.strictEqual(ok, true, "engine started");
@@ -94,7 +155,7 @@ test("installs the engine from the wheel, initialises and starts the app", { ski
 
 // A laptop coming from Hivemind: ~/.config/hivemind/worker.toml points at a hub (unreachable here). The app installs the
 // engine, migrates the config (reusing the old folders), and runs hm up in hub mode: worker + app, no local daemon.
-test("migrates a Hivemind laptop and starts in hub mode", { skip: process.platform !== "linux" || !process.env.HIVESWARM_WHEEL_DIR, timeout: 15 * 60 * 1000 }, async () => {
+test("migrates a Hivemind laptop and starts in hub mode", { skip: process.platform === "win32" || !process.env.HIVESWARM_WHEEL_DIR, timeout: 15 * 60 * 1000 }, async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "hs-legacy-"));
   const res = fs.mkdtempSync(path.join(os.tmpdir(), "hs-res-"));
   fs.mkdirSync(path.join(res, "engine"));
@@ -111,7 +172,7 @@ test("migrates a Hivemind laptop and starts in hub mode", { skip: process.platfo
   process.env.HIVEMIND_TOKEN = "legacy-token";
   for (const k of ["HIVESWARM_HOME", "HIVESWARM_CONFIG", "HIVESWARM_URL", "HIVESWARM_TOKEN"]) delete process.env[k];
   const port = 18000 + Math.floor(Math.random() * 1000);
-  const e = new Engine({ resourcesPath: res, logPath: path.join(home, "engine.log"), settings: { port }, platform: "linux" });
+  const e = new Engine({ resourcesPath: res, logPath: path.join(home, "engine.log"), settings: { port }, platform: process.platform });
   e.on("log", (l) => process.stdout.write("  | " + l + "\n"));
   try {
     assert.strictEqual(await e.start(), true, "engine started");

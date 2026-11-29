@@ -62,7 +62,7 @@ Its terminal is real only on the machine the app runs on. From another machine a
 
 Read-only views: `hm_status`, `hm_projects`, `hm_agents`, `hm_stats`, `hm_live`, `hm_list`, `hm_get`, `hm_tail`, `hm_feed`, `hm_diff`, `hm_deferred`, `hm_sessions`, `hm_inbox`, `hm_directives`, `hm_screen`, `hm_profiles`, `hm_plan_get`, `hm_recall`. Steering: `hm_plan`, `hm_pause`, `hm_resume`, `hm_brief`, `hm_remember`. Its own: `hm_start_project`, `hm_start_lead`.
 
-The tracker ([work.md](work.md)): it reads everything (`hm_issues`, `hm_issue`, `hm_ready`, `hm_triage_list`, `hm_goals`, `hm_goal`, `hm_waves`, `hm_pages`, `hm_page`, `hm_reviews`, `hm_mail`, `hm_specialists`), and on your word files and edits issues, comments, links, writes pages and goal updates, sends mail and triages (`hm_issue_create`, `hm_issue_update`, `hm_comment`, `hm_link`, `hm_triage`, `hm_page_write`, `hm_goal_post`, …). What it files for you goes to the backlog. It cannot start a run (`hm_delegate`) or merge; those are the lead's and yours.
+The tracker ([work.md](work.md)): it reads everything (`hm_issues`, `hm_issue`, `hm_ready`, `hm_triage_list`, `hm_goals`, `hm_goal`, `hm_waves`, `hm_pages`, `hm_page`, `hm_reviews`, `hm_mail`, `hm_specialists`), and on your word files and edits issues, comments, links, writes pages and goal updates, sends mail and triages (`hm_issue_create`, `hm_issue_update`, `hm_comment`, `hm_link`, `hm_triage`, `hm_triage_suggest`, `hm_page_write`, `hm_goal_post`, …). What it files for you goes to the backlog. It cannot start a run (`hm_delegate`) or merge; those are the lead's and yours.
 
 To give your own Claude Code the same role outside the app:
 

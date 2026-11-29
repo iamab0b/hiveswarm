@@ -119,31 +119,56 @@ def is_local_url(url: str) -> bool:
     if host in ("", "127.0.0.1", "localhost", "::1", "0.0.0.0"):
         return True
     try:
-        return host in (socket.gethostname().lower(), socket.getfqdn().lower())
+        from . import machine
+        return host in (socket.gethostname().lower(), socket.getfqdn().lower(), machine.name().lower(), machine.name().lower() + ".local")
     except Exception:
         return False
 
 
-def other_worker_running() -> str | None:
-    """A worker already running on this machine (a systemd service, another terminal): its command line, or None."""
-    if not shutil.which("pgrep"):
-        return None
-    r = subprocess.run(["pgrep", "-af", r"hiveswarm\.workers\.remote|hiveswarm-worker|hivemind-worker|hivemind\.workers\.remote"],
-                       capture_output=True, text=True)
-    me = {str(os.getpid()), str(os.getppid())}
-    my_home = str(Path.home())
-    for line in r.stdout.splitlines():
-        pid, _, cmd = line.partition(" ")
-        if pid in me or "pgrep" in cmd:
+WORKER_RE = re.compile(r"hiveswarm\.workers\.remote|hiveswarm-worker|hivemind-worker|hivemind\.workers\.remote")
+
+
+def worker_lines(ps_output: str, me: set[str]) -> list[tuple[str, str, str]]:
+    """The worker processes in the output of `ps -axo pid=,user=,command=`: (pid, user, command line)."""
+    out = []
+    for line in ps_output.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) < 3 or parts[0] in me:
             continue
+        pid, user, cmd = parts
+        if WORKER_RE.search(cmd) and not cmd.lstrip().startswith(("ps ", "pgrep ", "grep ")):
+            out.append((pid, user, cmd.strip()))
+    return out
+
+
+def other_worker_running() -> str | None:
+    """A worker already running on this machine (a systemd service, another terminal): its command line, or None.
+    Reads the process list with `ps`, which Linux and macOS both have with these options."""
+    if not shutil.which("ps"):
+        return None
+    try:
+        r = subprocess.run(["ps", "-axo", "pid=,user=,command="], capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    my_home = str(Path.home())
+    try:
+        import getpass
+        my_user = getpass.getuser()
+    except Exception:
+        my_user = ""
+    for pid, user, cmd in worker_lines(r.stdout, {str(os.getpid()), str(os.getppid())}):
         try:
+            # Linux: the process's own HOME says whose worker it is (another user's, or another test home's)
             env = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
             home_of = next((e[5:].decode(errors="replace") for e in env if e.startswith(b"HOME=")), None)
             if home_of is not None and home_of != my_home:
-                continue  # another user's (or another test home's) worker
+                continue
         except OSError:
-            pass
-        return cmd.strip()
+            # no /proc (macOS), or not ours to read: go by the user the process runs as
+            # (ps cuts a long user name short, so a prefix is a match)
+            if my_user and user and not (my_user.startswith(user.rstrip("+")) or user.isdigit() and user == str(os.getuid())):
+                continue
+        return cmd
     return None
 
 
@@ -183,7 +208,7 @@ def plan(ui: bool = True) -> dict[str, Any]:
 
 
 def detect_agents() -> dict[str, str | None]:
-    return {name: shutil.which(binary) for name, binary in adapters.BINARIES.items()}
+    return {name: adapters.which(binary) for name, binary in adapters.BINARIES.items()}
 
 
 def _free_port(preferred: int) -> int:

@@ -69,7 +69,7 @@ def coder_id(profile: str, key: str) -> str:
 
 # What an agent definition may carry besides adapter, model and effort. One definition describes the chat agent, a
 # profile's lead and each of its coders; all of it ends up in the agent's `[agents.*]` table on the worker.
-EXTRAS = ("endpoint", "context", "permission_mode", "timeout", "flags", "env", "mcp_servers")
+EXTRAS = ("endpoint", "context", "permission_mode", "timeout", "max_turns", "max_tokens", "flags", "env", "mcp_servers")
 PERMISSION_MODES = ("auto", "acceptEdits", "bypass", "ask")
 CHAT_BUILTIN = ("claude_code", "codex")  # built-in harnesses that can be the chat agent; any ACP harness can too
 
@@ -131,7 +131,8 @@ def _role(raw: Any, what: str, cfg: Config | None = None, chat: bool = False) ->
         if cfg is not None and endpoint not in (cfg.raw.get("endpoints") or {}):
             raise ProfileError(f"{what}: no endpoint named {endpoint}")
         out["endpoint"] = endpoint
-    for key, low, high in (("context", 1000, 100_000_000), ("timeout", 30, 172_800)):
+    for key, low, high in (("context", 1000, 100_000_000), ("timeout", 30, 172_800),
+                           ("max_turns", 1, 100_000), ("max_tokens", 1_000, 10_000_000_000)):
         v = raw.get(key)
         if v in (None, "", 0):
             continue
@@ -368,7 +369,7 @@ def wanted(cfg: Config) -> dict[str, dict[str, Any]]:
 
 # The keys of an `[agents.*]` table that a definition owns: the app writes them and takes them away again.
 TABLE_KEYS = ("adapter", "model", "effort", "endpoint", "base_url", "api_format", "key_env", "context", "permission_mode",
-              "timeout", "flags", "env", "mcp_servers")
+              "timeout", "max_turns", "max_tokens", "flags", "env", "mcp_servers")
 
 
 def table_fields(cfg: Config, role: dict[str, Any]) -> dict[str, Any]:

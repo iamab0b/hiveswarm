@@ -264,6 +264,7 @@ export function attentionLabel(a: Attention): string {
     case "question": return "Asks you";
     case "input": return "Waiting for you";
     case "usage_limit": return "Usage limit";
+    case "budget": return "Budget reached";
     case "handoff": return "Handoff";
     case "failed": return "Failed";
     case "directive": return "Standing order";
@@ -279,6 +280,7 @@ export function attentionTone(kind: string): "warn" | "danger" | "success" | "in
     case "question": return "warn";
     case "input": return "success";
     case "usage_limit": return "info";
+    case "budget": return "warn";
     case "failed": return "danger";
     case "directive": return "warn";
     case "stalled": return "warn";

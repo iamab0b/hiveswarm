@@ -4,7 +4,6 @@ import asyncio
 import json
 import os
 import shutil
-import socket
 import subprocess
 import time
 from typing import Any
@@ -17,6 +16,7 @@ from textual.containers import Horizontal, Vertical
 from textual.reactive import reactive
 from textual.widgets import DataTable, Footer, Header, Input, RichLog, Static, TabbedContent, TabPane
 
+from .. import machine
 from . import decompose as _decompose
 from .client import Client, DaemonError
 from .live import (
@@ -189,7 +189,7 @@ class HiveswarmApp(App[None]):
         self._inbox: list[dict[str, Any]] = []
         self._seen_attention: set[tuple[str, str, int]] = set()
         self._inbox_selected: str | None = None
-        self._hostname = socket.gethostname()
+        self._hostname = machine.name()
         self._tmux_ok = bool(shutil.which("tmux"))
         self._session_agents: list[str] = ["claude_code"]
 

@@ -4,7 +4,9 @@
  *
  * On Windows the engine lives in WSL2 (that is where the agent CLIs are), so every command goes through
  * `wsl.exe [-d distro] [-u user] -e bash -lc '<script>'` (-e passes the script to bash untouched, with no second
- * shell in between). On Linux and macOS it runs in a login shell directly.
+ * shell in between). On Linux and macOS it runs in a login shell directly: the scripts in bash (every Mac has one
+ * at /bin/bash), with the PATH read once from the user's own shell, which on macOS is zsh. That is where Homebrew,
+ * nvm and the agent CLIs put themselves, and an app started from the Dock gets none of it otherwise.
  *
  * First run: the engine is installed into ~/.hiveswarm/venv from the wheel bundled with the app (with uv when it is
  * there or Python 3.11+ is not, else python3 -m venv), and hm plus the other entry points are linked into
@@ -18,6 +20,7 @@ const { spawn, spawnSync } = require("node:child_process");
 const http = require("node:http");
 const path = require("node:path");
 const fs = require("node:fs");
+const os = require("node:os");
 const { EventEmitter } = require("node:events");
 
 const DEFAULTS = {
@@ -30,8 +33,12 @@ const DEFAULTS = {
 };
 
 // Every engine command starts with this: the engine's venv and the usual places CLIs get installed to, plus nvm.
-const HM_PATH = 'export PATH="$HOME/.hiveswarm/venv/bin:$HOME/.local/bin:$HOME/.bun/bin:$HOME/.cargo/bin:/usr/local/bin:$PATH"; '
+// Homebrew's directories on Apple silicon come last: they are there for a Mac whose shell PATH could not be read.
+const HM_PATH = 'export PATH="$HOME/.hiveswarm/venv/bin:$HOME/.local/bin:$HOME/.bun/bin:$HOME/.cargo/bin:/usr/local/bin:$PATH:/opt/homebrew/bin:/opt/homebrew/sbin"; '
   + '[ -s "$HOME/.nvm/nvm.sh" ] && . "$HOME/.nvm/nvm.sh" >/dev/null 2>&1; true';
+
+// Shells whose `-lic '<script>'` runs a POSIX-style script after reading the user's profile and rc files.
+const POSIX_SHELLS = ["zsh", "bash", "ksh", "mksh"];
 
 const MARK = "__HIVESWARM_PATH__";
 
@@ -138,10 +145,30 @@ class Engine extends EventEmitter {
     return (this.userPath ? `export PATH=${shQuote(this.userPath)}:"$PATH"; ` : "") + HM_PATH;
   }
 
-  /** argv for running `script` in a login shell, through WSL on Windows. */
-  argv(script, { interactive = false } = {}) {
+  /**
+   * The user's own login shell as [path, name]: what their terminal runs, so its PATH is the one to read. On
+   * Windows the engine is in WSL and this is bash there.
+   */
+  userShell() {
+    if (this.platform === "win32") return ["bash", "bash"];
+    let sh = process.env.SHELL || "";
+    if (!sh) {
+      try {
+        sh = os.userInfo().shell || "";
+      } catch {
+        sh = "";
+      }
+    }
+    const name = path.basename(sh);
+    if (sh && (POSIX_SHELLS.includes(name) || name === "fish")) return [sh, name];
+    return ["bash", "bash"];
+  }
+
+  /** argv for running `script` in a login shell, through WSL on Windows. `shell` overrides which one. */
+  argv(script, { interactive = false, shell: own = null } = {}) {
     let shell = (this.settings.shell || "bash -lc").split(/\s+/).filter(Boolean);
     if (interactive && !this.settings.shell) shell = ["bash", "-lic"];
+    if (own && !this.settings.shell) shell = own;
     if (this.platform === "win32") {
       const a = [];
       if (this.settings.distro) a.push("-d", this.settings.distro);
@@ -153,8 +180,8 @@ class Engine extends EventEmitter {
   }
 
   /** Run a script to completion; resolves {code, out}. Output is logged unless quiet. */
-  run(script, { quiet = false, timeoutMs = 0, interactive = false } = {}) {
-    const { cmd, args } = this.argv(script, { interactive });
+  run(script, { quiet = false, timeoutMs = 0, interactive = false, shell = null } = {}) {
+    const { cmd, args } = this.argv(script, { interactive, shell });
     return new Promise((resolve) => {
       let out = "";
       let p;
@@ -189,11 +216,38 @@ class Engine extends EventEmitter {
    * anything else .bashrc adds), so the worker finds the same agent CLIs the user does.
    */
   async captureUserPath() {
-    const r = await this.run(`printf '${MARK}%s${MARK}' "$PATH"`, { quiet: true, timeoutMs: 30000, interactive: true });
-    const m = new RegExp(`${MARK}(.*?)${MARK}`, "s").exec(r.out);
+    const [sh, name] = this.userShell();
+    // fish keeps PATH as a list; every other shell here has it as one colon-separated string
+    const script = name === "fish" ? `printf '${MARK}%s${MARK}' (string join : $PATH)` : `printf '${MARK}%s${MARK}' "$PATH"`;
+    let r = await this.run(script, { quiet: true, timeoutMs: 30000, interactive: true, shell: [sh, "-lic"] });
+    let m = new RegExp(`${MARK}(.*?)${MARK}`, "s").exec(r.out);
+    if (!m && name !== "bash") {
+      this.log(`could not read the PATH from ${name}; trying bash`);
+      r = await this.run(`printf '${MARK}%s${MARK}' "$PATH"`, { quiet: true, timeoutMs: 30000, interactive: true });
+      m = new RegExp(`${MARK}(.*?)${MARK}`, "s").exec(r.out);
+    }
     this.userPath = m ? cleanPath(m[1], this.platform) : "";
-    if (this.userPath) this.log(`using your shell's PATH (${this.userPath.split(":").length} directories)`);
+    if (this.userPath) this.log(`using your ${name} shell's PATH (${this.userPath.split(":").length} directories)`);
     return this.userPath;
+  }
+
+  /** What the engine needs besides itself, with how to get what is missing on this system. */
+  async missingTools() {
+    const r = await this.run(`${this.pre()}; for t in git tmux; do command -v "$t" >/dev/null 2>&1 || echo "MISSING:$t"; done; `
+      // on a Mac without the command line tools, /usr/bin/git exists and only opens Apple's installer
+      + `[ "$(uname)" = Darwin ] && ! xcode-select -p >/dev/null 2>&1 && echo "MISSING:clt"; true`, { quiet: true, timeoutMs: 30000 });
+    const missing = [...r.out.matchAll(/MISSING:(\w+)/g)].map((x) => x[1]);
+    const mac = this.platform === "darwin";
+    const how = {
+      tmux: mac ? "brew install tmux" : "sudo apt install -y tmux",
+      git: mac ? "xcode-select --install" : "sudo apt install -y git",
+      clt: "xcode-select --install",
+    };
+    const lines = [];
+    if (missing.includes("clt") || (mac && missing.includes("git"))) lines.push(`git is missing (it comes with Apple's command line tools): ${how.clt}`);
+    else if (missing.includes("git")) lines.push(`git is missing: ${how.git}`);
+    if (missing.includes("tmux")) lines.push(`tmux is missing, so agents cannot have terminals: ${how.tmux}`);
+    return lines;
   }
 
   /** WSL distros on this machine (Windows only). */
@@ -261,6 +315,7 @@ class Engine extends EventEmitter {
       return false;
     }
     await this.captureUserPath();
+    for (const line of await this.missingTools()) this.log(`note: ${line}`);
     const iv = await this.installedVersion();
     if (!iv.ok) {
       this.setState("failed", this.platform === "win32"
@@ -319,7 +374,9 @@ class Engine extends EventEmitter {
       this.pre(),
       'H="${HIVESWARM_HOME:-$HOME/.hiveswarm}"',
       'mkdir -p "$H" "$HOME/.local/bin"',
-      'py_ok() { command -v python3 >/dev/null 2>&1 && python3 -c "import sys, venv, ensurepip; sys.exit(0 if sys.version_info >= (3, 11) else 1)" >/dev/null 2>&1; }',
+      // macOS ships /usr/bin/python3 as a stub that opens Apple's installer when the command line tools are missing
+      'py_stub() { [ "$(uname)" = Darwin ] && [ "$(command -v python3)" = /usr/bin/python3 ] && ! xcode-select -p >/dev/null 2>&1; }',
+      'py_ok() { command -v python3 >/dev/null 2>&1 && ! py_stub && python3 -c "import sys, venv, ensurepip; sys.exit(0 if sys.version_info >= (3, 11) else 1)" >/dev/null 2>&1; }',
       'if ! command -v uv >/dev/null 2>&1 && ! py_ok; then',
       '  echo "no uv and no Python 3.11+ with venv: installing uv (a single binary in ~/.local/bin) to provide one"',
       '  if command -v curl >/dev/null 2>&1; then curl -LsSf https://astral.sh/uv/install.sh | sh; else wget -qO- https://astral.sh/uv/install.sh | sh; fi',
@@ -427,4 +484,4 @@ class Engine extends EventEmitter {
   }
 }
 
-module.exports = { Engine, DEFAULTS, shQuote, cleanPath, HM_PATH };
+module.exports = { Engine, DEFAULTS, shQuote, cleanPath, HM_PATH, POSIX_SHELLS };

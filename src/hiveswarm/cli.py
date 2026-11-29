@@ -52,7 +52,54 @@ def _post(path: str, body: dict[str, Any]) -> Any:
     return r.json()
 
 
+def _count_arg(text: str | None) -> int | None:
+    """`40`, `2M`, `500k` as a number."""
+    if text is None:
+        return None
+    s = text.strip().replace(",", "").replace("_", "").lower()
+    mult = 1
+    if s.endswith(("k", "m")):
+        mult = 1_000 if s[-1] == "k" else 1_000_000
+        s = s[:-1]
+    try:
+        return int(float(s) * mult)
+    except ValueError:
+        print(f"not a number: {text} (write 40, 500k or 2M)", file=sys.stderr)
+        sys.exit(1)
+
+
+def _budget_arg(a: argparse.Namespace) -> dict[str, int] | None:
+    b = {k: v for k, v in (("turns", _count_arg(a.turns)), ("tokens", _count_arg(a.tokens))) if v is not None}
+    return b or None
+
+
+def _say_budget(b: dict[str, Any] | None) -> str:
+    from . import budgets
+    return budgets.say(b) if b else "none"
+
+
+def cmd_budget(a: argparse.Namespace) -> None:
+    """The budget of a run: `hm budget` shows it, `hm budget --turns 40 --tokens 2M` sets the hub's, with --project
+    one project's. `--turns 0` or `--tokens 0` takes that limit away."""
+    change = _budget_arg(a)
+    if a.project:
+        cur = _get(f"/projects/{a.project}/settings")
+        if change is not None:
+            cur = _post(f"/projects/{a.project}/settings", {"budget": {**(cur.get("budget") or {}), **change}})
+        print(f"{a.project}: {_say_budget(cur.get('budget'))}   (the hub's: {_say_budget(cur.get('budget_default'))})")
+        return
+    cur = _get("/settings")
+    if change is not None:
+        cur = _post("/settings", {"budget": {**(cur.get("budget") or {}), **change}})
+    print(f"each run: {_say_budget(cur.get('budget'))}")
+    for name in sorted(_get("/projects") or {}):
+        own = (_get(f"/projects/{name}/settings") or {}).get("budget")
+        if own:
+            print(f"  {name}: {_say_budget(own)}")
+
+
 def cmd_add(a: argparse.Namespace) -> None:
+    budget = _budget_arg(a)
     if a.file:
         added = 0
         with open(a.file) as f:
@@ -61,7 +108,7 @@ def cmd_add(a: argparse.Namespace) -> None:
                 if not line or line.startswith("#"):
                     continue
                 spec, _, acc = line.partition(" || ")
-                out = _post("/tasks", {"project": a.project, "spec": spec.strip(),
+                out = _post("/tasks", {"project": a.project, "spec": spec.strip(), "budget": budget,
                                        "acceptance": acc.strip() or a.acceptance, "repo_path": a.repo, "base_ref": a.base})
                 print(out["id"], spec[:60])
                 added += 1
@@ -70,7 +117,7 @@ def cmd_add(a: argparse.Namespace) -> None:
     spec = a.spec if a.spec != "-" else sys.stdin.read()
     out = _post("/tasks", {
         "project": a.project, "spec": spec, "acceptance": a.acceptance,
-        "repo_path": a.repo, "base_ref": a.base,
+        "repo_path": a.repo, "base_ref": a.base, "budget": budget,
     })
     print(out["id"])
 
@@ -226,16 +273,73 @@ def cmd_catalog(a: argparse.Namespace) -> None:
         if not a.pack:
             print("which pack?", file=sys.stderr)
             sys.exit(1)
-        r = _post(f"/catalog/packs/{a.pack}", {"enabled": a.action == "on"})
+        body: dict[str, Any] = {"enabled": a.action == "on"}
+        if a.only is not None:
+            body["specialists"] = [x.strip() for x in a.only.split(",") if x.strip()]
+        r = _post(f"/catalog/packs/{a.pack}", body)
         print("on: " + (", ".join(r.get("enabled") or []) or "(none)"))
+        pack = r.get("pack") or {}
+        if pack.get("enabled") and pack.get("only"):
+            print(f"{a.pack}: only {', '.join(pack['only'])}")
         return
     for p in _get("/catalog").get("packs") or []:
         mark = "on " if p["enabled"] else "off"
-        print(f"{mark} {p['name']:18} {p['title']}: {_count(len(p['specialists']), 'specialist')}, {_count(len(p['skills']), 'skill')}"
+        some = f" ({p['on']} of {len(p['specialists'])} on)" if p["enabled"] and p.get("only") else ""
+        print(f"{mark} {p['name']:18} {p['title']}: {_count(len(p['specialists']), 'specialist')}{some}, {_count(len(p['skills']), 'skill')}"
               + ("  (tests a running system: needs targets and your approval per run)" if p.get("scoped") else ""))
         if a.action == "list" and a.pack == p["name"]:
             for s in p["specialists"]:
-                print(f"      {s['id']:40} {', '.join(s['roles']):24} {s['description'][:80]}")
+                mark = ("on " if s.get("enabled") else "off") if p["enabled"] else "   "
+                print(f"   {mark} {s['id']:38} {s.get('summary') or s['description'][:80]}")
+
+
+def cmd_registry(a: argparse.Namespace) -> None:
+    """Agents from the Agent Client Protocol registry: `hm registry [words]` lists them, `hm registry install ID`
+    installs one on this machine and declares it on the hub as a harness, `hm registry remove ID` takes it off."""
+    from . import registry
+    try:
+        if a.action == "install":
+            if not a.words:
+                print("which agent? hm registry lists them", file=sys.stderr)
+                sys.exit(1)
+            got = registry.install(a.words[0], a.how, a.allow_unverified,
+                                   progress=(lambda done, total: print(f"\r  {done // 1048576} MB" + (f" of {total // 1048576}" if total else ""), end="", file=sys.stderr))
+                                   if sys.stderr.isatty() else None)
+            if sys.stderr.isatty():
+                print(file=sys.stderr)
+            name = a.name or got["name"]
+            _post("/harnesses", {"name": name, **got["spec"]})
+            check = {True: "checksum matched", False: "NOT checked: the registry gives no checksum", None: ""}[got["verified"]]
+            print(f"installed {got['note']} as the harness {name}" + (f" ({check})" if check else ""))
+            print("  command: " + " ".join(got["spec"]["command"]))
+            if got.get("first_start"):
+                print(f"  {got['first_start']}")
+            print("  Sign it in the way its own page says (usually by running it once in a shell). On a machine that runs the "
+                  "desktop app the worker picks the harness up by itself; otherwise add it under [harnesses.*] in that "
+                  "machine's worker.toml (docs/connections.md).")
+            return
+        if a.action == "remove":
+            if not a.words:
+                print("which agent?", file=sys.stderr)
+                sys.exit(1)
+            r = registry.remove(a.words[0])
+            print(f"removed {a.words[0]} from this machine; its harness {r['harness']} is still declared on the hub "
+                  "(remove it under Control → Connections when nothing uses it)")
+            return
+        words = ([a.action] if a.action not in ("list", "search") else []) + list(a.words)
+        got = registry.listing(" ".join(words) or None, a.refresh)
+    except registry.RegistryError as e:
+        print(str(e), file=sys.stderr)
+        sys.exit(1)
+    print(f"{len(got['agents'])} of {got['count']} agents from {got['source']} for {got['platform']}" + (" (offline: the last copy)" if got["stale"] else ""))
+    for v in got["agents"]:
+        if v["installed"]:
+            mark = f"installed {v['installed']['version']}" + (f" -> {v['version']}" if v["update"] else "")
+        else:
+            mark = v["how"] if v["available"] else "no"
+        note = "" if v["available"] or v["installed"] else f"  ({v['why_not']})"
+        flag = "  [no checksum]" if v["checksum"] is False else ""
+        print(f"  {v['id']:24} {v['version']:12} {mark:18} {(v['license'] or '?'):14} {v['description'][:70]}{flag}{note}")
 
 
 def cmd_connections(a: argparse.Namespace) -> None:
@@ -740,7 +844,15 @@ def main() -> None:
     s.add_argument("--file", "-f", help="one task per line: SPEC || ACCEPTANCE   (acceptance optional; # comments ok)")
     s.add_argument("--repo", help="override project repo_path")
     s.add_argument("--base", default="HEAD")
+    s.add_argument("--turns", help="budget of this run in turns, e.g. 40")
+    s.add_argument("--tokens", help="budget of this run in tokens, e.g. 2M")
     s.set_defaults(fn=cmd_add)
+
+    s = sub.add_parser("budget", help="how much a run may use before it stops and asks: hm budget | hm budget --turns 40 --tokens 2M [--project NAME]")
+    s.add_argument("--turns", help="turns per run; 0 for no limit")
+    s.add_argument("--tokens", help="tokens per run, e.g. 2M; 0 for no limit")
+    s.add_argument("--project", help="one project's budget instead of the hub's")
+    s.set_defaults(fn=cmd_budget)
 
     s = sub.add_parser("list", help="list tasks")
     s.add_argument("--project")
@@ -788,13 +900,23 @@ def main() -> None:
     s.add_argument("--limit", type=int, default=100)
     s.set_defaults(fn=cmd_issues)
 
-    s = sub.add_parser("catalog", help="packs of specialists: hm catalog | hm catalog list PACK | hm catalog on PACK | hm catalog off PACK")
+    s = sub.add_parser("catalog", help="packs of specialists: hm catalog | hm catalog list PACK | hm catalog on PACK [--only a,b] | hm catalog off PACK")
     s.add_argument("action", nargs="?", default="show", choices=["show", "list", "on", "off"])
     s.add_argument("pack", nargs="?")
+    s.add_argument("--only", help="with on: the specialists of the pack to turn on, comma-separated (all of them when left out)")
     s.set_defaults(fn=cmd_catalog)
 
     s = sub.add_parser("connections", help="the API endpoints and harnesses declared on the hub")
     s.set_defaults(fn=cmd_connections)
+
+    s = sub.add_parser("registry", help="agents from the ACP registry: hm registry [words] | hm registry install ID | hm registry remove ID")
+    s.add_argument("action", nargs="?", default="list", help="list (default), install, remove, or a word to search for")
+    s.add_argument("words", nargs="*", help="the agent's id for install and remove; words to search for otherwise")
+    s.add_argument("--how", choices=["binary", "npx", "uvx"], help="with install: which of the agent's distributions to use")
+    s.add_argument("--name", help="with install: the harness name to declare it as (its id by default)")
+    s.add_argument("--allow-unverified", action="store_true", help="with install: accept a download the registry gives no checksum for")
+    s.add_argument("--refresh", action="store_true", help="read the registry again now instead of the copy of the last hour")
+    s.set_defaults(fn=cmd_registry)
 
     s = sub.add_parser("profiles", help="profiles: which models lead and code; --project shows what a project runs on")
     s.add_argument("--project", help="show this project's profile resolved to agents and live lanes")

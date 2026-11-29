@@ -96,6 +96,7 @@ def test_work_tab_list_board_peek_keys_triage_and_command_menu(stack, page):
         filed = mk(title="The retry helper swallows errors", actor="codex", source="agent")
         assert filed["status"] == "triage"
         noise = mk(title="Rename every variable", actor="codex", source="agent")
+        sug = mk(title="Crash when the orders file is missing", actor="codex", source="agent")
 
         page.goto(page.base + "/work", wait_until="load")
         page.wait_for_url("**/work/inbox", timeout=10000)
@@ -105,7 +106,7 @@ def test_work_tab_list_board_peek_keys_triage_and_command_menu(stack, page):
         _rows(page).first.wait_for(timeout=15000)
         assert _rows(page).count() == 3, "open issues; triage has its own page"
         assert page.locator(f"[data-issue-row='{b['key']}']").inner_text().count("blocked") == 1
-        assert page.locator("[data-sidebar] [data-side='triage-worktab']").inner_text().strip().endswith("2")
+        assert page.locator("[data-sidebar] [data-side='triage-worktab']").inner_text().strip().endswith("3")
 
         page.keyboard.press("c")
         dialog = page.locator("[data-create-issue]")
@@ -190,6 +191,15 @@ def test_work_tab_list_board_peek_keys_triage_and_command_menu(stack, page):
         stack.wait_for(lambda: _issue(stack, noise["key"])["status"] == "canceled", 10, "2 and a reason to decline")
         assert any("Not worth the churn" in (e["body"] or "") for e in _issue(stack, noise["key"])["events"])
         page.locator(f"[data-triage-row='{noise['key']}']").wait_for(state="detached", timeout=10000)
+        # What is left carries the first pass's suggestion; Y does what it says.
+        last = page.locator(f"[data-triage-row='{sug['key']}']")
+        last.wait_for(timeout=10000)
+        assert last.locator("[data-suggestion=accept]").inner_text() == "a first look suggests accept as high · #bug"
+        assert page.locator("[data-first-pass=suggest]").count() == 1
+        page.keyboard.press("y")
+        stack.wait_for(lambda: _issue(stack, sug["key"])["status"] == "backlog", 10, "Y to do what was suggested")
+        assert (_issue(stack, sug["key"])["priority"], _issue(stack, sug["key"])["labels"]) == (2, ["bug"])
+        last.wait_for(state="detached", timeout=10000)
 
         page.keyboard.press("Control+k")
         menu = page.locator("[data-command-menu]")
@@ -204,6 +214,21 @@ def test_work_tab_list_board_peek_keys_triage_and_command_menu(stack, page):
         page.keyboard.press("Enter")
         page.wait_for_url("**/work/my", timeout=10000)
         page.locator("[data-focus-group=progress]").wait_for(timeout=10000)
+
+        # A goal draws how its scope and its finished work moved.
+        goal = stack.post("/goals", {"project": "worktab", "name": "Orders v1", "target_date": "2031-03-01"})
+        for key in (a["key"], b["key"]):
+            stack.http.patch(f"/issues/{key}", json={"goal": goal["id"]}).raise_for_status()
+        page.goto(page.base + f"/work/goals/{goal['id']}", wait_until="load")
+        graph = page.locator("[data-goal-graph]")
+        graph.locator("svg path[data-graph-line=done]").wait_for(state="attached", timeout=15000)
+        now = stack.get(f"/goals/{goal['id']}/progress")["now"]
+        assert now["scope"] == 2
+        assert [graph.locator(f"[data-graph-{k}]").inner_text() for k in ("scope", "started", "done")] == [str(now["scope"]), str(now["started"]), str(now["done"])]
+        assert graph.locator("[data-graph-pace]").count() == 1 and "pace for" in graph.inner_text(), "a target date draws the pace to it"
+        box = graph.locator("svg").bounding_box()
+        page.mouse.move(box["x"] + box["width"] * 0.6, box["y"] + box["height"] / 2)
+        stack.wait_for(lambda: graph.locator("[data-graph-when]").inner_text() != "now", 5, "a date under the pointer")
         assert not page.errors
     finally:
         stack.http.delete("/projects/worktab")
@@ -231,6 +256,15 @@ def test_inbox_and_reviews_answer_agents_from_the_work_tab(stack, page):
         page.locator(f"[data-review='{run}']").wait_for(timeout=15000)
         page.locator("[data-diff]").wait_for(timeout=15000)
         assert "+" in page.locator("[data-diff]").inner_text() and "add.py" in page.locator("[data-reviews]").inner_text()
+        # The same diff side by side: removed lines on the left, added on the right, and nothing scrolls sideways.
+        assert page.locator("[data-diff]").get_attribute("data-diff-view") == "unified"
+        page.locator("[data-diff-mode=split]").click()
+        page.locator("[data-diff][data-diff-view=split] [data-split-row]").first.wait_for(timeout=5000)
+        assert page.locator("[data-split-row] [data-cell='+']").count() >= 1
+        assert page.evaluate("() => { const d = document.querySelector('[data-diff]'); return d.scrollWidth - d.clientWidth; }") == 0
+        assert page.evaluate("() => localStorage.getItem('hiveswarm.diff')") == "split", "the choice is remembered"
+        page.locator("[data-diff-mode=unified]").click()
+        page.locator("[data-diff][data-diff-view=unified]").wait_for(timeout=5000)
         untested = next(r for r in stack.get("/reviews")["reviews"] if r["id"] == run)["untested"]
         page.locator("[data-approve-merge]").click()
         if untested:
@@ -310,11 +344,43 @@ def test_connections_definitions_and_catalog_on_the_control_tab(stack, page):
         cat = page.locator("[data-catalog]")
         cat.scroll_into_view_if_needed()
         assert cat.locator("[data-pack][data-enabled=true]").count() == 0, "nothing is on by default"
+        # Turning a pack on asks which of its specialists you want.
         cat.locator("[data-pack-switch=core] [role=switch]").click()
-        stack.wait_for(lambda: stack.get("/catalog")["enabled"] == ["core"], 10, "the pack to be turned on")
+        pick = page.locator("[data-choose-specialists=core]")
+        pick.wait_for(timeout=5000)
+        assert pick.locator("[data-chosen-count]").inner_text() == "12 of 12 chosen" and stack.get("/catalog")["enabled"] == []
+        pick.locator("[data-choose-none]").click()
+        assert pick.locator("[data-choose-save]").is_disabled(), "a pack with nobody in it is not turned on"
+        for name in ("code-reviewer", "planner"):
+            pick.locator(f"[data-choose={name}] input").check()
+        assert pick.locator("[data-choose-save]").inner_text() == "Turn on 2 specialists"
+        pick.locator("[data-choose-save]").click()
+        pick.wait_for(state="detached", timeout=10000)
+        core = lambda: next(p for p in stack.get("/catalog")["packs"] if p["name"] == "core")  # noqa: E731
+        stack.wait_for(lambda: stack.get("/catalog")["enabled"] == ["core"] and core()["only"] == ["code-reviewer", "planner"], 10, "the pack on with two specialists")
+        cat.locator("[data-pack=core][data-on='2']").wait_for(timeout=10000)
+        assert "2 of 12 specialists on" in cat.locator("[data-pack=core] [data-pack-count]").inner_text()
+
+        # Opening a pack lists its specialists with one short line each, and nothing grows sideways.
         cat.locator("[data-pack=core] button[aria-label=specialists]").click()
         spec = cat.locator("[data-specialist='core/code-reviewer']")
         spec.wait_for(timeout=5000)
+        assert spec.locator("[data-specialist-summary]").inner_text() == "Reviews a change for quality, security and maintainability."
+        assert cat.locator("[data-specialist='core/tdd-guide']").get_attribute("data-specialist-on") == "false"
+        for width in (1280, 900):
+            page.set_viewport_size({"width": width, "height": 800})
+            page.wait_for_timeout(200)
+            wide = page.evaluate("""() => { const c = document.querySelector('[data-control]'); const l = document.querySelector('[data-pack-list=core]');
+                return [c.scrollWidth - c.clientWidth, l.scrollWidth - l.clientWidth, document.documentElement.scrollWidth - window.innerWidth]; }""")
+            assert wide == [0, 0, 0], f"the catalog must not scroll sideways at {width}px: {wide}"
+        page.set_viewport_size({"width": 1400, "height": 900})
+        cat.locator("[data-specialist-switch='core/tdd-guide'] [role=switch]").click()
+        stack.wait_for(lambda: core()["only"] == ["code-reviewer", "planner", "tdd-guide"], 10, "one more specialist switched on from the list")
+        cat.locator("[data-pack-choose=core]").click()
+        pick.wait_for(timeout=5000)
+        assert pick.locator("[data-chosen-count]").inner_text() == "3 of 12 chosen"
+        page.keyboard.press("Escape")
+        pick.wait_for(state="detached", timeout=5000)
         spec.get_by_role("button", name="read its card").click()
         card = page.locator("[data-specialist-dialog]")
         card.wait_for(timeout=10000)
@@ -327,6 +393,8 @@ def test_connections_definitions_and_catalog_on_the_control_tab(stack, page):
         stack.http.delete("/profiles/uimix")
         stack.http.delete("/harnesses/uiacp")
         stack.http.delete("/endpoints/uirouter")
+        everyone = [s["name"] for p in stack.get("/catalog")["packs"] if p["name"] == "core" for s in p["specialists"]]
+        stack.http.post("/catalog/packs/core", json={"enabled": True, "specialists": everyone})
         stack.post("/catalog/packs/core", {"enabled": False})
         import httpx
         httpx.post(page.base + "/api/local/materialize", timeout=60)

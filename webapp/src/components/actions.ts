@@ -1,6 +1,6 @@
 import { toast } from "sonner";
 import { api, ApiError } from "@/lib/api";
-import type { Task } from "@/lib/types";
+import type { Budget, Task } from "@/lib/types";
 import { short } from "@/lib/utils";
 
 function fail(e: unknown) {
@@ -75,9 +75,18 @@ export const act = {
       fail(e);
     }
   },
-  retry: async (id: string, spec?: string | null, acceptance?: string | null) => {
+  /** Give a session at its budget more of what ran out; `resume` tells the agent to carry on where it was stopped. */
+  giveBudget: async (id: string, part: "turns" | "tokens", more: number, resume = false) => {
     try {
-      const r = await api.retry(id, spec, acceptance);
+      await api.sessionBudget(id, part === "turns" ? { add_turns: more, resume } : { add_tokens: more, resume });
+      toast.success(`${short(id)} has ${more.toLocaleString()} more ${part}`);
+    } catch (e) {
+      fail(e);
+    }
+  },
+  retry: async (id: string, spec?: string | null, acceptance?: string | null, budget?: Budget) => {
+    try {
+      const r = await api.retry(id, spec, acceptance, budget);
       if (r.ok) toast.success(`Reopened ${short(id)}`);
       else toast.warning(r.reason || "retry refused");
     } catch (e) {

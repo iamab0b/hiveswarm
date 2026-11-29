@@ -4,8 +4,8 @@ Everything on one laptop or desktop: the daemon, the classifier, one worker and 
 
 ## 1. Prerequisites
 
-- Linux or WSL2 (macOS works for headless tasks; interactive sessions need tmux, which Homebrew has)
-- Python 3.11 or newer, git, tmux (`sudo apt install tmux`)
+- Linux, WSL2 or macOS
+- Python 3.11 or newer, git, tmux. Linux and WSL2: `sudo apt install -y python3 python3-venv git tmux`. macOS: `xcode-select --install` for git, then `brew install tmux uv` ([more on macOS](desktop.md#macos))
 - Docker is optional: with it, acceptance commands run in a clean container; without it they run directly in the task's worktree
 - At least one coding-agent CLI on your PATH and signed in:
 
@@ -21,10 +21,10 @@ Everything on one laptop or desktop: the daemon, the classifier, one worker and 
 Download the wheel from the [Releases page](https://github.com/iamab0b/hiveswarm/releases), then:
 
 ```bash
-pip install --user ./hiveswarm-0.5.0-py3-none-any.whl
+pip install --user ./hiveswarm-0.5.1-py3-none-any.whl
 ```
 
-`pipx install ./hiveswarm-*.whl` or `uv tool install ./hiveswarm-*.whl` work the same way. The web app is bundled in the wheel; no Node needed. From a checkout: `pip install -e '.[dev]'`.
+`pipx install ./hiveswarm-*.whl` or `uv tool install ./hiveswarm-*.whl` work the same way. On macOS use `uv tool install`: the system Python is too old, and uv brings its own. The web app is bundled in the wheel; no Node needed. From a checkout: `pip install -e '.[dev]'`.
 
 ## 3. Initialise
 

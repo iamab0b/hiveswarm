@@ -6,6 +6,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -25,6 +26,22 @@ HOOK_SETTINGS: Any = None
 MCP_CONFIG: Any = None  # set by the worker: task -> the --mcp-config JSON that gives a run the tracker tools
 
 _local = threading.local()
+
+
+def pty_wrap(argv: list[str], platform: str | None = None) -> list[str]:
+    """Run a command under `script` so it sees a terminal. The util-linux one takes the command as one string
+    after -c; the BSD one (macOS) takes it as the arguments after the output file."""
+    if (platform or sys.platform) == "darwin" or (platform or sys.platform).startswith(("freebsd", "openbsd", "netbsd")):
+        return ["script", "-q", "/dev/null", *argv]
+    return ["script", "-qec", shlex.join(argv), "/dev/null"]
+
+
+def which(binary: Any) -> str | None:
+    """Where a harness's command is on this machine, or None. A command given as a path (an agent installed from
+    the ACP registry is `~/.hiveswarm/acp/<id>/current/<cmd>`) is looked up as that path, with `~` as this machine's
+    home; a bare name is looked up on PATH."""
+    b = str(binary or "").strip()
+    return shutil.which(os.path.expanduser(b)) if b else None
 
 
 def cancel_event() -> threading.Event:
@@ -68,7 +85,44 @@ def _fmt(kind: str, text: str) -> str:
     return "\n".join(prefix + line for line in text.splitlines()) + "\n"
 
 
+def usage_tokens(usage: Any) -> int:
+    """Everything one model call read and wrote, cached input included: the measure a token budget counts."""
+    if not isinstance(usage, dict):
+        return 0
+    return sum(int(usage.get(k) or 0) for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"))
+
+
+class TokenCount:
+    """Adds up the usage on Claude Code's `assistant` lines (its stream and its transcript). One model call is
+    written as several lines, one per content block, with the same message id and usage: it counts once."""
+
+    def __init__(self) -> None:
+        self.total = 0
+        self._by_id: dict[str, int] = {}
+
+    def add(self, message: Any) -> int:
+        """Count one assistant message; returns how many tokens it added."""
+        if not isinstance(message, dict):
+            return 0
+        n = usage_tokens(message.get("usage"))
+        if not n:
+            return 0
+        mid = str(message.get("id") or "")
+        before = self._by_id.get(mid, 0) if mid else 0
+        if mid:
+            if n <= before:
+                return 0
+            self._by_id[mid] = n
+            if len(self._by_id) > 4000:
+                for k in list(self._by_id)[:2000]:
+                    del self._by_id[k]
+        self.total += n - before
+        return n - before
+
+
 def claude_parser(meta: dict[str, Any], cwd: str | None = None) -> Parser:
+    count = TokenCount()
+
     def parse(line: str) -> list[tuple[str, str]]:
         s = line.strip()
         if not s:
@@ -90,6 +144,8 @@ def claude_parser(meta: dict[str, Any], cwd: str | None = None) -> Parser:
             return []
         if t == "assistant":
             out: list[tuple[str, str]] = []
+            if count.add(ev.get("message")):
+                meta["live_tokens"] = count.total
             for b in (ev.get("message") or {}).get("content") or []:
                 bt = b.get("type")
                 if bt == "text" and (b.get("text") or "").strip():
@@ -118,6 +174,8 @@ def claude_parser(meta: dict[str, Any], cwd: str | None = None) -> Parser:
                 + (usage.get("cache_creation_input_tokens") or 0)
             meta["tokens_out"] = usage.get("output_tokens") or 0
             meta["cost_usd"] = ev.get("total_cost_usd")
+            if ev.get("subtype") == "error_max_turns":
+                meta["max_turns_hit"] = ev.get("num_turns") or True
             secs = (ev.get("duration_ms") or 0) / 1000
             cost = f" · ${ev['total_cost_usd']:.3f}" if ev.get("total_cost_usd") else ""
             out = [("info", f"finished ({ev.get('subtype', '?')}) · {ev.get('num_turns', '?')} turns · {secs:.0f}s{cost}")]
@@ -421,7 +479,9 @@ def codex_endpoint_args(cfg: dict[str, Any]) -> list[str]:
 
 def _run(cmd: list[str], cwd: str, env: dict[str, str] | None, timeout: int, stdin: str | None = None,
          emit: LogSink = None, parser: Parser | None = None, stderr_kind: str = "err",
-         stderr_parser: Parser | None = None) -> dict[str, Any]:
+         stderr_parser: Parser | None = None, stop: Callable[[], str | None] | None = None) -> dict[str, Any]:
+    """Run one headless agent to its end. `stop` is asked every second and ends the run when it returns a reason
+    (a token budget that ran out): the outcome is then `budget` and the reason is the first line of the log."""
     full_env = {**os.environ, **getattr(_ctx, "env", {}), **(env or {})}
     if SANDBOX:
         cmd = [*SANDBOX, *cmd]
@@ -459,6 +519,12 @@ def _run(cmd: list[str], cwd: str, env: dict[str, str] | None, timeout: int, std
                 proc.wait()
                 t1.join(timeout=3); t2.join(timeout=3)
                 return {"ok": False, "outcome": "timeout", "log": ("".join(out) + "".join(err))[-4000:]}
+            why = stop() if stop else None
+            if why:
+                proc.kill()
+                proc.wait()
+                t1.join(timeout=3); t2.join(timeout=3)
+                return {"ok": False, "outcome": "budget", "log": why + "\n" + ("".join(out) + "".join(err))[-4000:]}
     t1.join(timeout=3); t2.join(timeout=3)
     log = ("".join(out) + "\n" + "".join(err))[-6000:]
     return {"ok": proc.returncode == 0, "outcome": "done" if proc.returncode == 0 else "error", "log": log, "exit": proc.returncode}
@@ -541,10 +607,25 @@ def claude_code(task: dict[str, Any], wt: str, handoff: str, cfg: dict[str, Any]
                 cmd += ["--mcp-config", conf, "--allowedTools", "mcp__hiveswarm"]
         except Exception:
             pass
+    budget = task.get("budget") if isinstance(task.get("budget"), dict) else {}
+    if budget.get("turns"):
+        cmd += ["--max-turns", str(int(budget["turns"]))]
     cmd += extra_flags(cfg)
     meta: dict[str, Any] = {}
-    res = _run(cmd, wt, env, int(cfg.get("timeout", 1800)), emit=emit, parser=claude_parser(meta, wt))
+
+    def over() -> str | None:
+        from .. import budgets
+        return budgets.over({"tokens": budget.get("tokens")}, 0, int(meta.get("live_tokens") or 0)) if budget.get("tokens") else None
+
+    res = _run(cmd, wt, env, int(cfg.get("timeout", 1800)), emit=emit, parser=claude_parser(meta, wt), stop=over)
+    hit = meta.pop("max_turns_hit", None)
+    live = meta.pop("live_tokens", None)
     res.update({k: v for k, v in meta.items() if v is not None})
+    if res.get("outcome") == "budget" and live and not res.get("tokens_in"):
+        res["tokens_in"] = live  # stopped before Claude Code printed its own total
+    if hit and res.get("outcome") != "budget":
+        res.update(ok=False, outcome="budget",
+                   log=f"reached its budget of {int(budget.get('turns') or 0) or hit} turns\n" + (res.get("log") or "")[-4000:])
     return res
 
 
@@ -585,7 +666,7 @@ def antigravity(task: dict[str, Any], wt: str, handoff: str, cfg: dict[str, Any]
         inner += ["--model", cfg["model"]]
     inner += extra_flags(cfg)
     if cfg.get("pty", True) and shutil.which("script"):
-        cmd = ["script", "-qec", shlex.join(inner), "/dev/null"]
+        cmd = pty_wrap(inner)
     else:
         cmd = inner
     return _run(cmd, wt, None, int(cfg.get("timeout", 1800)), stdin="", emit=emit)

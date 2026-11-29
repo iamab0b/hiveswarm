@@ -11,9 +11,11 @@ import { Button } from "./ui/button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "./ui/fields";
 import { EventStream } from "./EventStream";
 import { AttentionPanel } from "./Attention";
+import { sayBudget, sayTokens } from "./Budget";
 import { StandingOrders } from "./StandingOrders";
 import { ConfirmDialog, ContinueDialog, RetryDialog } from "./dialogs";
 import { act } from "./actions";
+import { DiffFiles, DiffModeToggle } from "./Diff";
 
 export function DiffView({ id }: { id: string }) {
   const [d, setD] = useState<{ ok: boolean; stat?: string; diff?: string; error?: string; branch?: string } | null>(null);
@@ -22,59 +24,12 @@ export function DiffView({ id }: { id: string }) {
   }, [id]);
   if (!d) return <div className="p-4 text-[12px] text-dim">loading diff</div>;
   if (!d.ok) return <div className="p-4 text-[12px] text-dim">{d.error || "no diff"}</div>;
-  const files = splitDiff(d.diff || "");
   return (
     <div className="grid gap-3">
-      <div className="mono whitespace-pre-wrap rounded-md border border-border bg-surface-2 px-3 py-2 text-muted">{(d.stat || "").trim()}</div>
-      {files.map((f) => (
-        <div key={f.name} className="overflow-hidden rounded-md border border-border">
-          <div className="mono flex items-center gap-2 border-b border-border bg-surface-2 px-3 py-1.5">
-            <span className="text-fg">{f.name}</span>
-            <span className="text-success">+{f.add}</span>
-            <span className="text-danger">−{f.del}</span>
-          </div>
-          <div className="mono max-h-[520px] overflow-auto bg-surface leading-[19px]">
-            {f.lines.map((l, i) => (
-              <div key={i} className={cn("flex", l.t === "+" && "bg-success/10", l.t === "-" && "bg-danger/10", l.t === "@" && "bg-surface-2 text-muted")}>
-                <span className="num w-10 shrink-0 select-none pr-2 text-right text-dim">{l.old ?? ""}</span>
-                <span className="num w-10 shrink-0 select-none pr-2 text-right text-dim">{l.new ?? ""}</span>
-                <span className={cn("w-4 shrink-0 select-none", l.t === "+" && "text-success", l.t === "-" && "text-danger")}>{l.t === "@" ? "" : l.t}</span>
-                <span className={cn("whitespace-pre-wrap break-all pr-3", l.t === "+" && "text-success", l.t === "-" && "text-danger")}>{l.s}</span>
-              </div>
-            ))}
-          </div>
-        </div>
-      ))}
+      <div className="flex items-start gap-3 rounded-md border border-border bg-surface-2 px-3 py-2"><span className="mono min-w-0 flex-1 whitespace-pre-wrap text-muted">{(d.stat || "").trim()}</span><DiffModeToggle /></div>
+      <DiffFiles text={d.diff || ""} />
     </div>
   );
-}
-
-function splitDiff(diff: string) {
-  const files: { name: string; add: number; del: number; lines: { t: string; s: string; old?: number; new?: number }[] }[] = [];
-  let cur: (typeof files)[number] | null = null;
-  let o = 0, n = 0;
-  for (const raw of diff.split("\n")) {
-    if (raw.startsWith("diff --git")) {
-      const m = raw.match(/ b\/(.+)$/);
-      cur = { name: m ? m[1] : raw, add: 0, del: 0, lines: [] };
-      files.push(cur);
-      continue;
-    }
-    if (!cur) continue;
-    if (raw.startsWith("+++") || raw.startsWith("---") || raw.startsWith("index ") || raw.startsWith("new file") || raw.startsWith("deleted file") || raw.startsWith("similarity") || raw.startsWith("rename")) continue;
-    if (raw.startsWith("@@")) {
-      const m = raw.match(/@@ -(\d+)(?:,\d+)? \+(\d+)/);
-      o = m ? Number(m[1]) : 0;
-      n = m ? Number(m[2]) : 0;
-      cur.lines.push({ t: "@", s: raw });
-      continue;
-    }
-    if (raw.startsWith("+")) { cur.add++; cur.lines.push({ t: "+", s: raw.slice(1), new: n++ }); continue; }
-    if (raw.startsWith("-")) { cur.del++; cur.lines.push({ t: "-", s: raw.slice(1), old: o++ }); continue; }
-    if (raw.startsWith("\\")) continue;
-    cur.lines.push({ t: " ", s: raw.slice(1), old: o++, new: n++ });
-  }
-  return files;
 }
 
 function Row({ k, v }: { k: string; v: React.ReactNode }) {
@@ -124,6 +79,8 @@ function Detail({ id, tab: firstTab, onClose }: { id: string; tab?: string; onCl
   const att = !ended && isSession && role !== "chat" && sess.attention && sess.attention.kind !== "input" ? sess.attention : null;
   const flag = !ended ? flagAttention(t) : untestedFlag(t);
   const hasWork = role === "session" || role === "task";
+  let runBudget = "";
+  try { runBudget = t.budget ? sayBudget(JSON.parse(t.budget)) : ""; } catch { runBudget = ""; }
   return (
     <div className="flex h-full min-h-0 flex-col" data-detail={id}>
       <div className="flex min-h-11 shrink-0 flex-wrap items-center gap-2 border-b border-border px-4 py-1.5">
@@ -183,7 +140,7 @@ function Detail({ id, tab: firstTab, onClose }: { id: string; tab?: string; onCl
                       <div key={a.id} className="px-3 py-2">
                         <div className="flex items-center gap-2 text-[12px]">
                           <AgentChip agent={a.agent} size="sm" />
-                          <span className={cn("font-medium", a.outcome === "pass" ? "text-success" : a.outcome ? "text-danger" : "text-muted")}>{a.outcome || "running"}</span>
+                          <span className={cn("font-medium", a.outcome === "pass" ? "text-success" : a.outcome === "budget" ? "text-accent" : a.outcome ? "text-danger" : "text-muted")}>{a.outcome === "budget" ? "stopped at its budget" : a.outcome || "running"}</span>
                           <span className="num text-dim">{Math.round(a.wall_seconds || 0)}s</span>
                           {a.tokens_in ? <span className="num text-dim">tok {a.tokens_in}/{a.tokens_out}</span> : null}
                           {a.steps ? <span className="num text-dim" title="tool steps · average seconds per step · slowest step">{a.steps} steps · avg {fmtSecs(a.step_avg_s)} · max {fmtSecs(a.step_max_s)}{a.slow_steps ? <span> · {a.slow_steps} slow</span> : null}</span> : null}
@@ -205,6 +162,12 @@ function Detail({ id, tab: firstTab, onClose }: { id: string; tab?: string; onCl
                   <Row k="agent" v={<span className="mono">{agent || "unassigned"}</span>} />
                   {isSession ? <Row k="terminal" v={sess.host ? <span className="mono">{sess.host}{sess.tmux ? ` ${sess.tmux}` : ""}</span> : "not started"} /> : null}
                   {isSession ? <Row k="permissions" v={sess.permission_mode || "auto"} /> : null}
+                  {isSession && (sess.budget?.turns || sess.budget?.tokens) ? <Row k="budget" v={<span data-budget-row className={cn(sess.over_budget && "text-accent")}>{[
+                    sess.budget.turns ? `${sess.turns || 0} of ${sess.budget.turns} turns` : null,
+                    sess.budget.tokens ? `${sayTokens(sess.tokens || 0)} of ${sayTokens(sess.budget.tokens)} tokens` : null,
+                  ].filter(Boolean).join(" · ")}</span>} /> : null}
+                  {isSession && sess.tokens && !sess.budget?.tokens ? <Row k="tokens" v={<span className="num">{sayTokens(sess.tokens)}</span>} /> : null}
+                  {!isSession && runBudget ? <Row k="budget" v={<span data-budget-row>{runBudget}</span>} /> : null}
                   {hasWork ? <Row k="base" v={<span className="mono">{t.base_ref}</span>} /> : null}
                   {t.worktree ? <Row k="worktree" v={<span className="mono break-all text-[11px]">{t.worktree}</span>} /> : null}
                   {t.state === "done" && hasWork ? <Row k="branch" v={<span className="mono">hiveswarm/{t.id}</span>} /> : null}

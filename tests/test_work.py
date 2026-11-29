@@ -6,6 +6,7 @@ import asyncio
 import os
 import sys
 import time
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -255,6 +256,135 @@ def test_triage_rules_goals_waves_pages_mail_and_views(stack, track):
 
 
 @needs_tmux
+def test_a_goal_keeps_the_history_of_its_scope_and_progress(stack, track):
+    goal = stack.post("/goals", {"project": track, "name": "Burn up", "target_date": "2031-03-01"})
+    gid = goal["id"]
+    empty = stack.get(f"/goals/{gid}/progress")
+    assert empty["points"] == [] and empty["now"] == {"scope": 0, "started": 0, "done": 0} and empty["target"] > empty["end"]
+
+    def step(fn):
+        time.sleep(1.1)   # the history is kept to the second; each step is its own moment
+        return fn()
+
+    a = step(lambda: stack.post("/issues", {"project": track, "title": "First of the goal", "status": "todo", "goal": gid}))
+    b = step(lambda: stack.post("/issues", {"project": track, "title": "Second of the goal", "status": "todo", "goal": gid}))
+    step(lambda: _patch(stack, a["key"], status="in_progress"))
+    step(lambda: (_patch(stack, a["key"], status="done"), _patch(stack, b["key"], status="canceled")))
+    c = stack.post("/issues", {"project": track, "title": "Joins later", "status": "backlog"})
+    step(lambda: _patch(stack, c["key"], goal=gid))
+    step(lambda: _patch(stack, c["key"], goal="none"))
+    # what agents file waits in triage and does not count until it is accepted
+    filed = step(lambda: stack.post("/issues", {"project": track, "title": "Found on the way", "actor": "codex", "source": "agent", "goal": gid}))
+    assert filed["status"] == "triage"
+
+    p = stack.get(f"/goals/{gid}/progress")
+    seen = [(x["scope"], x["started"], x["done"]) for x in p["points"]]
+    assert seen == [(1, 0, 0), (2, 0, 0), (2, 1, 0), (1, 0, 1), (2, 0, 1), (1, 0, 1)], seen
+    assert [x["ts"] for x in p["points"]] == sorted({x["ts"] for x in p["points"]}), "one point per moment, in order"
+    assert p["start"] <= p["points"][0]["ts"] <= p["points"][-1]["ts"] <= p["end"]
+    now = stack.get(f"/goals/{gid}")["progress"]
+    assert p["now"] == {"scope": now["total"], "started": now["started"], "done": now["done"]} == {"scope": 1, "started": 0, "done": 1}
+    step(lambda: stack.post(f"/issues/{filed['key']}/triage", {"action": "accept"}))
+    assert stack.get(f"/goals/{gid}/progress")["now"]["scope"] == 2
+    assert stack.http.get("/goals/nope/progress").status_code == 404
+    stack.http.delete(f"/goals/{gid}")
+
+
+def test_a_finished_issue_leaves_a_recap(stack, track):
+    first = stack.post("/issues", {"project": track, "title": "Docstring for add", "status": "todo", "acceptance": "python3 -c 'import add'"})
+    nxt = stack.post("/issues", {"project": track, "title": "Mention the docstring in the README", "status": "todo", "blocked_by": [first["key"]]})
+    stack.post(f"/issues/{first['key']}/comment", {"body": "Keep it to one line."})
+    assert _issue(stack, first["key"]).get("recap") in (None, "")
+    run = stack.post(f"/issues/{first['key']}/start", {"agent": "claude_code"})["run"]
+    stack.wait_for(lambda: _issue(stack, first["key"])["status"] == "in_review", 120, "the run to pass")
+    assert not _issue(stack, first["key"]).get("recap"), "nothing is summed up before the work is finished"
+    assert stack.post(f"/tasks/{run}/merge", {"force": True, "by": "you"})["ok"]
+    stack.wait_for(lambda: _issue(stack, first["key"])["status"] == "done", 20, "the merge to close the issue")
+    recap = _issue(stack, first["key"])["recap"]
+    lines = recap.splitlines()
+    assert lines[0] == f"{first['key']} Docstring for add: done by claude_code (1 run, merged)."
+    assert any(ln.startswith("Changed: add.py") and "1 file changed" in ln for ln in lines), recap
+    assert "Check: python3 -c 'import add'" in lines and "Comment (you): Keep it to one line." in lines, recap
+
+    # the next issue in line is told what the one before it came to
+    brief = stack.post(f"/issues/{nxt['key']}/start", {"agent": "claude_code"})
+    spec = stack.task(brief["run"])["task"]["spec"]
+    assert "Finished before this, which it builds on:" in spec and f"- {first['key']} Docstring for add: done by claude_code" in spec
+    stack.post(f"/tasks/{brief['run']}/cancel")
+
+    # an issue closed by hand is summed up too, and closing it again with nothing new writes nothing twice
+    by_hand = stack.post("/issues", {"project": track, "title": "Renew the certificate", "status": "todo"})
+    done = _patch(stack, by_hand["key"], status="done")
+    assert done["recap"] == f"{by_hand['key']} Renew the certificate: done by hand."
+    mem = stack.get("/memory/recall", q="Docstring add", project=track)
+    if mem["backend"] != "none":
+        assert any(first["key"] in it["text"] for it in mem["items"]), "the recap is in the project's memory"
+
+
+def test_triage_gets_a_first_pass(stack, track):
+    def filed(title: str, **k) -> dict:
+        return stack.post("/issues", {"project": track, "title": title, "actor": "codex", "source": "agent", **k})
+
+    assert stack.get(f"/projects/{track}/triage_pass")["mode"] == "suggest"
+    known = stack.post("/issues", {"project": track, "title": "Order totals reject negative amounts", "status": "todo"})
+
+    # the hub's own look: wording that repeats an open issue, and a label and a priority from what the text says
+    again = filed("Order totals reject negative amounts too")
+    s1 = again["suggestion"]
+    assert s1["by"] == "hiveswarm" and s1["action"] == "duplicate" and s1["duplicate_of"] == known["key"] and known["key"] in s1["note"]
+    crash = filed("Crash when the config file is missing", description="Traceback on start without config.toml.")
+    s2 = crash["suggestion"]
+    assert (s2["action"], s2["priority"], s2["labels"], s2["duplicate_of"]) == ("accept", 2, ["bug"], None)
+    typo = filed("Typo in the README heading")
+    assert typo["suggestion"]["priority"] == 4 and typo["suggestion"]["labels"] == ["docs", "chore"]
+    assert all(_issue(stack, i["key"])["status"] == "triage" for i in (again, crash, typo)), "a suggestion decides nothing"
+
+    # one call carries a suggestion out
+    done = stack.post(f"/issues/{crash['key']}/suggestion/apply", {})
+    assert (done["status"], done["priority"], done["labels"]) == ("backlog", 2, ["bug"])
+    dup = stack.post(f"/issues/{again['key']}/suggestion/apply", {})
+    assert dup["status"] == "duplicate" and dup["duplicate_of"] == known["id"]
+
+    # the lead's suggestion replaces the hub's, shows in the activity, and still decides nothing
+    said = stack.post(f"/issues/{typo['key']}/suggest", {"action": "decline", "note": "The heading is spelled that way on purpose.", "actor": "lead"})
+    assert said["status"] == "triage" and said["suggestion"]["by"] == "lead" and said["suggestion"]["action"] == "decline"
+    assert any(e["kind"] == "suggested" and e["actor"] == "lead" for e in said["events"])
+    assert stack.http.post(f"/issues/{typo['key']}/suggest", json={"action": "duplicate"}).status_code == 400
+    assert stack.http.post(f"/issues/{typo['key']}/suggest", json={"action": "merge"}).status_code == 400
+    assert stack.http.post(f"/issues/{known['key']}/suggest", json={"action": "accept"}).status_code == 409, "only what is in triage"
+    gone = stack.post(f"/issues/{typo['key']}/suggestion/apply", {})
+    assert gone["status"] == "canceled" and any("Declined: The heading is spelled that way on purpose." in (e["body"] or "") for e in gone["events"])
+
+    # a project can let its lead decide, or have no first pass at all
+    assert stack.post(f"/projects/{track}/triage_pass", {"mode": "decide"})["mode"] == "decide"
+    assert tomllib.loads((stack.home / "config.toml").read_text())["projects"][track]["triage"] == {"first_pass": "decide"}
+    auto = filed("Retry helper hides the last error")
+    decided = stack.post(f"/issues/{auto['key']}/suggest", {"action": "accept", "priority": "high", "labels": ["bug"], "note": "Real.", "actor": "lead"})
+    assert decided["applied"] is True and decided["status"] == "backlog" and decided["priority"] == 2
+    mine = filed("Something only a person should judge")
+    kept = stack.post(f"/issues/{mine['key']}/suggest", {"action": "accept", "priority": "low"})
+    assert kept["status"] == "triage", "your own suggestion is a note to yourself, not a decision"
+    assert stack.post(f"/projects/{track}/triage_pass", {"mode": "off"})["mode"] == "off"
+    assert filed("Nobody looks at this first")["suggestion"] is None
+    assert stack.http.post(f"/projects/{track}/triage_pass", json={"mode": "sometimes"}).status_code == 400
+    stack.post(f"/projects/{track}/triage_pass", {"mode": "suggest"})
+
+    # with a lead running, the tracker asks it to make the pass: one brief for everything new
+    lead = stack.post("/leads", {"project": track})["id"]
+    try:
+        a = filed("Pagination skips the last page")
+        b = filed("Search ignores accents")
+        briefs = stack.wait_for(lambda: [x for x in stack.get(f"/projects/{track}/briefs")["briefs"] if x["created_by"] == "tracker"], 40,
+                                "the tracker to ask the lead for a first pass")
+        text = briefs[0]["text"]
+        assert a["key"] in text and b["key"] in text and "hm_triage_suggest" in text and "the human decides" in text
+        assert _issue(stack, a["key"])["suggestion"]["asked"], "it is asked once"
+        time.sleep(7)
+        assert len([x for x in stack.get(f"/projects/{track}/briefs")["briefs"] if x["created_by"] == "tracker"]) == len(briefs)
+    finally:
+        stack.post(f"/tasks/{lead}/cancel")
+
+
 def test_a_session_that_needs_you_is_in_the_inbox(stack, track):
     stack.post("/notifications/mark", {"action": "archive"})
     tid = stack.post("/sessions", {"project": "track", "spec": "Session test: improve add.py", "permission_mode": "auto", "origin": "test"})["id"]
@@ -302,7 +432,7 @@ def test_agents_use_the_tracker_through_mcp(stack, track):
         import json
         names = {t.name for t in (await s.list_tools()).tools}
         assert {"hm_issues", "hm_issue", "hm_issue_create", "hm_comment", "hm_claim", "hm_ready", "hm_mail", "hm_page_write"} <= names
-        assert not names & {"hm_add_tasks", "hm_merge", "hm_delegate", "hm_new_session", "hm_triage", "hm_cancel", "hm_send", "hm_staffing"}, names
+        assert not names & {"hm_add_tasks", "hm_merge", "hm_delegate", "hm_new_session", "hm_triage", "hm_triage_suggest", "hm_cancel", "hm_send", "hm_staffing"}, names
         filed = json.loads(_text(await s.call_tool("hm_issue_create", {"project": "", "title": "The formatter needs a locale", "status": "done"})))
         assert filed["status"] == "triage" and filed["project"] == "track", "an agent at work proposes; it cannot skip triage"
         await s.call_tool("hm_comment", {"key": a_key, "body": "Used the stdlib; no new dependency."})
@@ -320,6 +450,8 @@ def test_agents_use_the_tracker_through_mcp(stack, track):
         made = json.loads(_text(await s.call_tool("hm_issue_create", {"project": "track", "title": "Tidy the README"})))
         assert made["status"] == "backlog", "what the chat agent files for you goes to the backlog"
         assert filed in _text(await s.call_tool("hm_triage_list", {"project": "track"}))
+        first = json.loads(_text(await s.call_tool("hm_triage_suggest", {"key": filed, "action": "accept", "priority": "low", "labels": ["chore"], "note": "Small."})))
+        assert first["status"] == "triage" and not first["applied"] and first["suggested"] == {"action": "accept", "priority": 4, "labels": ["chore"], "note": "Small."}
         assert json.loads(_text(await s.call_tool("hm_triage", {"key": filed, "action": "accept", "status": "todo"})))["status"] == "todo"
 
     asyncio.run(_with_mcp(_mcp_env(stack, "chat"), chat))

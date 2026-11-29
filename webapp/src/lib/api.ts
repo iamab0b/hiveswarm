@@ -1,4 +1,4 @@
-import type { Agent, AgentTable, AppSettings, ChatRef, DeferredItem, Directive, FeedEntry, LiveStep, InboxItem, LocalAgentsInfo, LocalInfo, LogEntry, Plan, ProfileInput, Project, ProjectProfile, ProjectSettings, RulesetRow, SessionInfo, StatRow, Subscription, Summary, SwarmProfile, Task, TaskDetail } from "./types";
+import type { Agent, AgentTable, AppSettings, Budget, ChatRef, DeferredItem, Directive, FeedEntry, LiveStep, InboxItem, LocalAgentsInfo, LocalInfo, LogEntry, Plan, ProfileInput, Project, ProjectProfile, ProjectSettings, RulesetRow, SessionInfo, StatRow, Subscription, Summary, SwarmProfile, Task, TaskDetail } from "./types";
 
 export class ApiError extends Error {
   status: number;
@@ -57,6 +57,8 @@ export const api = {
   sessionAnswer: (id: string, choice: string, text?: string) => req<{ ok: boolean }>("POST", `/sessions/${id}/answer`, { choice, text }),
   sessionSend: (id: string, text: string) => req<{ ok: boolean }>("POST", `/sessions/${id}/send`, { text }),
   sessionFinish: (id: string) => req<{ ok: boolean }>("POST", `/sessions/${id}/finish`),
+  sessionBudget: (id: string, b: { turns?: number; tokens?: number; add_turns?: number; add_tokens?: number; resume?: boolean }) =>
+    req<{ ok: boolean; budget: Budget | null; over_budget: string | null }>("POST", `/sessions/${id}/budget`, b),
   sessionContinue: (id: string, agent: string, permission_mode?: string) => req<{ ok: boolean; id?: string; pending?: boolean }>("POST", `/sessions/${id}/continue`, { agent, permission_mode }),
   sessionViewed: (id: string) => req<{ ok: boolean }>("POST", `/sessions/${id}/viewed`),
   /** The last `lines` lines of a session's terminal, history included, as text. */
@@ -70,7 +72,8 @@ export const api = {
     return "";
   },
   cancel: (id: string) => req<{ ok: boolean; reason?: string }>("POST", `/tasks/${id}/cancel`),
-  retry: (id: string, spec?: string | null, acceptance?: string | null) => req<{ ok: boolean; reason?: string }>("POST", `/tasks/${id}/retry`, { spec, acceptance }),
+  retry: (id: string, spec?: string | null, acceptance?: string | null, budget?: Budget) =>
+    req<{ ok: boolean; reason?: string }>("POST", `/tasks/${id}/retry`, { spec, acceptance, budget }),
   merge: (id: string, acknowledgeUntested = false) =>
     req<{ ok: boolean; into?: string; error?: string; reason?: string; output?: string; untested?: boolean }>("POST", `/tasks/${id}/merge`, undefined, acknowledgeUntested ? { acknowledge_untested: "true" } : undefined),
   deferred: (project: string, includeResolved = false) =>
@@ -89,14 +92,14 @@ export const api = {
   chatHome: (host: string | null, fresh = false) => req<ChatRef>("POST", "/chats/home", { host, fresh }),
   chatProject: (project: string, host: string | null) => req<ChatRef>("POST", `/chats/project/${project}`, { host }),
   settings: () => req<AppSettings>("GET", "/settings"),
-  setSettings: (p: { default_profile?: string; chat_model?: string; chat_effort?: string; chat?: Record<string, unknown> }) => req<AppSettings>("POST", "/settings", p),
+  setSettings: (p: { default_profile?: string; chat_model?: string; chat_effort?: string; chat?: Record<string, unknown>; budget?: Budget }) => req<AppSettings>("POST", "/settings", p),
   subscriptions: () => req<{ host: string; subscriptions: Subscription[] }>("GET", "/local/subscriptions"),
   projectPlan: (project: string) => req<{ project: string; plan: Plan | null }>("GET", `/projects/${project}/plan`),
   setPlan: (project: string, text: string) => req<{ project: string; plan: Plan }>("PUT", `/projects/${project}/plan`, { text, by: "you" }),
   pause: (project: string, reason: string) => req<{ ok: boolean }>("POST", `/projects/${project}/pause`, { by: "you", reason }),
   resume: (project: string) => req<{ ok: boolean; was_paused: boolean }>("POST", `/projects/${project}/resume`),
   projectSettings: (name: string) => req<ProjectSettings>("GET", `/projects/${name}/settings`),
-  setProjectSettings: (name: string, body: { agents?: string[]; ruleset?: string; ruleset_intensity?: string; profile?: string; lanes?: Record<string, number> }) =>
+  setProjectSettings: (name: string, body: { agents?: string[]; ruleset?: string; ruleset_intensity?: string; profile?: string; lanes?: Record<string, number>; budget?: Budget }) =>
     req<ProjectSettings>("POST", `/projects/${name}/settings`, body),
   remove: (id: string) => req<{ ok: boolean }>("DELETE", `/tasks/${id}`),
   plan: (p: { goal: string; project: string; new_repo: boolean }) =>

@@ -4,6 +4,38 @@ All notable changes to Hiveswarm. The format follows [Keep a Changelog](https://
 
 ## [Unreleased]
 
+## [0.5.1] — 2026-11-29
+
+macOS, agents from the ACP registry, budgets, and five things the tracker and the catalog were missing. Upgrading: install the 0.5.1 wheel on the hub first, then let the desktop app upgrade the laptop (or `uv tool install --force` the wheel there). The hub's database gains three columns by itself on first start (`issues.recap`, `issues.suggestion`, `tasks.budget`); `config.toml` and `worker.toml` need no change, and every new key is optional. Nothing new is switched on by the upgrade except the first triage pass, which only suggests.
+
+### Added
+- **macOS is a supported platform** ([docs/desktop.md](docs/desktop.md#macos), [docs/quickstart.md](docs/quickstart.md)). The desktop app reads the PATH from your own shell (zsh on a Mac), so Homebrew, nvm and the agent CLIs are found when the app is started from the Dock, and it names what is missing with the command that installs it (`brew install tmux`, `xcode-select --install`). The engine no longer depends on Linux-only tools: a running worker is found with `ps`, Antigravity's pty wrapper fits BSD `script`, Claude Code's hooks run on the worker's own interpreter instead of whatever `python3` is on PATH, and a machine's name is the one from System Settings (a Mac's host name follows the network), with `HIVESWARM_HOST` to override it. The macOS build of the app is ad-hoc signed. CI runs the engine's tests and the app's boot on a macOS runner. **This could not be tried on a Mac before release**: see *Not in this release*.
+- **Agents from the ACP registry** ([docs/connections.md](docs/connections.md#agents-from-the-acp-registry)). *From the registry* under Control → Connections lists the agents of the public Agent Client Protocol registry and installs one on the machine the app runs on: a binary is downloaded over https, checked against the registry's sha256 and unpacked under `~/.hiveswarm/acp/<id>/`; an agent distributed through npm or PyPI becomes `npx -y <package>` or `uvx <package>`. Either way it is declared on the hub as a harness and can be used in a profile at once. An entry without a checksum needs a second yes. `hm registry [words]`, `hm registry install ID`, `hm registry remove ID`.
+- **Budgets** ([docs/budgets.md](docs/budgets.md)): how many turns and how many tokens a run may use before it stops and asks you. Set for the hub, a project, a coder's definition, a specialist's pack, or one run (*Start work*, `hm add --turns --tokens`, `budget` on `hm_add_tasks`, `hm_new_session` and `hm_delegate`); an agent can give a run less than what is configured, never more. A session at its budget waits for you with a panel on its tile: nothing is approved for you, no agent can send it on, and a token budget also stops the turn it is in. A headless task is stopped and not retried. Tokens are counted live for Claude Code; other harnesses are held to turns in sessions only. `hm budget`, `POST /sessions/<id>/budget`.
+- **A first pass over triage** ([docs/work.md](docs/work.md#triage)). Every issue that lands in triage gets a suggestion: accept with a priority and labels, decline, or duplicate of another issue. The hub makes one at once from the issue's wording; a project's lead is briefed about new items and replaces it with its own (`hm_triage_suggest`). The suggestion shows beside the issue and <kbd>Y</kbd> carries it out. Per project the pass can also decide by itself or be off (`projects.<name>.triage.first_pass`).
+- **A recap on every finished issue**: who did it, what changed, how it was checked and what was left, written from the run's handoff and the issue's comments with no model call. It shows on the issue as *What it came to*, goes into the project's memory when memory is on, and is added to the brief of the issues that were blocked by it.
+- **A progress graph for goals**: scope, in progress and done over time, rebuilt from the issues' history, with a pace line to the target date.
+- **Split diffs**: every diff in the app (Reviews, a run's Diff tab) has a *unified / split* switch, remembered.
+- **Choosing which specialists of a pack are on** ([docs/catalog.md](docs/catalog.md)). Turning a pack on asks which of its specialists to enable, each has its own switch afterwards, and `[catalog.only]` holds the choice. `hm catalog on PACK --only a,b`.
+
+### Changed
+- **The catalog's lists read without scrolling sideways.** Each specialist has a one-line summary and its row wraps; the Control tab no longer widens when a pack is opened.
+- A harness's command may start with `~/`, which is the home directory of the machine that runs it.
+- An ACP agent that `npx` or `uvx` runs gets five minutes to start instead of one, since the first start downloads it.
+- The Shell setting of the desktop app is still `bash -lc` by default; the PATH it runs with now comes from your own shell on Linux and macOS (it came from bash).
+- Editing a declared harness in the app keeps its `env` table.
+
+### Fixed
+- `hm up` did not notice a worker that was already running on macOS (its check read `pgrep -af` output in the Linux format and `/proc`).
+
+### Not in this release
+- **A run on a real Mac.** The macOS work was written and reviewed against how macOS behaves, unit-tested where that is possible on Linux, and wired into CI on a macOS runner, whose first result arrives with this release's first push. That job reports without failing the run until it has been green for a while. Nobody has yet opened the app on a Mac.
+- Apple Developer ID signing and notarization of the macOS app: it is ad-hoc signed, so macOS asks before the first start.
+- A launchd service for the engine on macOS: the desktop app runs it, or `hm up` in a terminal.
+- Token budgets for harnesses other than Claude Code, and any budget for headless tasks on them or on the hub's own lanes.
+- Reviewing what the registry lists, signing an installed agent in, and installing on a machine other than the one you ask from.
+- Sync with Linear, Plane, Jira or GitHub Issues; recurring loops; more than one human user; a connector to ARTEX.
+
 ## [0.5.0] — 2026-11-28
 
 Any harness and any API, a tracker the agents work from, and a catalog of specialists. Upgrading: install the 0.5.0 wheel on the hub first, then let the desktop app upgrade the laptop (or `uv tool install --force` the wheel there). The hub's database gains the tracker's tables and three columns on `tasks` by itself on first start; `config.toml` and `worker.toml` need no change, and every new table in them is optional. Upgrade the hub first and then every worker: only a 0.5 worker runs declared harnesses, shells, specialists and the coders' tracker tools.

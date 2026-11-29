@@ -7,6 +7,7 @@ import { useStore } from "@/lib/store";
 import type { AdapterInfo, Agent, AppSettings, LocalAgentsInfo, ProfileCoder, ProfileRole, ProjectProfile, SwarmProfile } from "@/lib/types";
 import { agentLabel, cn } from "@/lib/utils";
 import { AgentChip, EmptyState } from "./bits";
+import { budgetOf, budgetText, parseCount, sayBudget, sayTokens, type BudgetText } from "./Budget";
 import { DEFAULT, ModelPicker, effortOptions } from "./LocalAgents";
 import { Button } from "./ui/button";
 import { Card } from "./ui/card";
@@ -68,6 +69,7 @@ export function ProfileCard({ p, agents, right, onCount, className, compact, idl
       <span className="shrink-0">{r ? <AgentChip agent={r.agent_id || r.adapter} provider={r.adapter} label={agentLabel(r.adapter)} lead={opts.lead} size="sm" /> : <span className="text-meta">—</span>}</span>
       <span className="min-w-0 flex-1 truncate text-muted">{r?.model ? <span className="mono text-fg">{r.model}</span> : <span>default model</span>}{r?.effort ? <> · effort {r.effort}</> : null}
         {r?.endpoint ? <> · via <span className="text-fg">{r.endpoint}</span></> : null}{r?.context ? <> · {Math.round(r.context / 1000)}k context</> : null}
+        {r?.max_turns || r?.max_tokens ? <> · budget {sayBudget({ turns: r.max_turns, tokens: r.max_tokens })}</> : null}
         {r && (r.flags?.length || r.env || r.mcp_servers || r.permission_mode || r.timeout) ? <span className="text-dim"> · more set</span> : null}</span>
       {opts.coder ? (
         <span className="num shrink-0 text-[12px] text-fg">
@@ -100,8 +102,8 @@ export function ProfileCard({ p, agents, right, onCount, className, compact, idl
 // ── editor ──────────────────────────────────────────────────────────────
 
 /** The part of an agent definition beyond harness, model and effort, as the text you type into its fields. */
-export interface Extra { endpoint: string; context: string; permission_mode: string; timeout: string; flags: string; env: string; mcp: string }
-const NO_EXTRA: Extra = { endpoint: "", context: "", permission_mode: "", timeout: "", flags: "", env: "", mcp: "" };
+export interface Extra { endpoint: string; context: string; permission_mode: string; timeout: string; max_turns: string; max_tokens: string; flags: string; env: string; mcp: string }
+const NO_EXTRA: Extra = { endpoint: "", context: "", permission_mode: "", timeout: "", max_turns: "", max_tokens: "", flags: "", env: "", mcp: "" };
 type RoleDraft = { adapter: string; model: string; effort: string; extra: Extra };
 type CoderDraft = RoleDraft & { count: number; id: number };
 let nextId = 1;
@@ -111,6 +113,7 @@ export function extraFrom(r: ProfileRole | null | undefined): Extra {
   if (!r) return { ...NO_EXTRA };
   return {
     endpoint: r.endpoint || "", context: r.context ? String(r.context) : "", permission_mode: r.permission_mode || "", timeout: r.timeout ? String(r.timeout) : "",
+    max_turns: r.max_turns ? String(r.max_turns) : "", max_tokens: r.max_tokens ? sayTokens(r.max_tokens) : "",
     flags: (r.flags || []).map((f) => (/\s/.test(f) ? JSON.stringify(f) : f)).join(" "),
     env: Object.entries(r.env || {}).map(([k, v]) => `${k}=${v}`).join("\n"),
     mcp: Object.entries(r.mcp_servers || {}).map(([n, s]) => `${n} = ${[s.command, ...(s.args || [])].join(" ")}`).join("\n"),
@@ -124,6 +127,8 @@ export function extraTo(x: Extra): Record<string, unknown> {
   if (x.context.trim()) out.context = Number(x.context.replace(/[, _]/g, "").replace(/k$/i, "000"));
   if (x.permission_mode) out.permission_mode = x.permission_mode;
   if (x.timeout.trim()) out.timeout = Number(x.timeout);
+  if (x.max_turns.trim()) out.max_turns = parseCount(x.max_turns) ?? x.max_turns;
+  if (x.max_tokens.trim()) out.max_tokens = parseCount(x.max_tokens) ?? x.max_tokens;
   if (x.flags.trim()) out.flags = x.flags.trim();
   const env: Record<string, string> = {};
   for (const line of x.env.split("\n")) {
@@ -146,7 +151,7 @@ export function extraCount(x: Extra): number {
 
 /** Everything else an agent definition can say: where its model is served, how much context it has, and how its
  *  harness is started. All of it is optional. */
-export function MoreFields({ x, onChange, endpoints, harness }: { x: Extra; onChange: (x: Extra) => void; endpoints: Endpoint[]; harness?: AdapterInfo }) {
+export function MoreFields({ x, onChange, endpoints, harness, budget }: { x: Extra; onChange: (x: Extra) => void; endpoints: Endpoint[]; harness?: AdapterInfo; budget?: boolean }) {
   const ep = endpoints.find((e) => e.name === x.endpoint);
   return (
     <div className="grid gap-3 rounded-md border border-border bg-surface-2/60 p-3 sm:grid-cols-2 lg:grid-cols-4" data-more-fields>
@@ -162,7 +167,9 @@ export function MoreFields({ x, onChange, endpoints, harness }: { x: Extra; onCh
           options={[{ value: NONE, label: "auto (risky actions ask you)" }, { value: "ask", label: "ask (every action asks you)" }, { value: "acceptEdits", label: "accept edits" }, { value: "bypass", label: "bypass (asks nothing)" }]} />
       </div>
       <div><Label hint="seconds, headless tasks">Timeout</Label><Input value={x.timeout} onChange={(e) => onChange({ ...x, timeout: e.target.value })} placeholder="1800" /></div>
-      <div className="sm:col-span-2"><Label hint="added to the harness's command line">Flags</Label><Input value={x.flags} onChange={(e) => onChange({ ...x, flags: e.target.value })} placeholder="--max-turns 40" className="mono" data-flags /></div>
+      {budget ? <div><Label hint="per run, then it asks you">Turn budget</Label><Input value={x.max_turns} onChange={(e) => onChange({ ...x, max_turns: e.target.value })} placeholder="no limit" data-max-turns /></div> : null}
+      {budget ? <div><Label hint="per run, e.g. 2M">Token budget</Label><Input value={x.max_tokens} onChange={(e) => onChange({ ...x, max_tokens: e.target.value })} placeholder="no limit" data-max-tokens /></div> : null}
+      <div className="sm:col-span-2"><Label hint="added to the harness's command line">Flags</Label><Input value={x.flags} onChange={(e) => onChange({ ...x, flags: e.target.value })} placeholder="--add-dir ../shared" className="mono" data-flags /></div>
       <div><Label hint="one KEY=value per line">Environment</Label><Textarea value={x.env} onChange={(e) => onChange({ ...x, env: e.target.value })} rows={2} className="mono text-[12px]" placeholder="HTTPS_PROXY=http://proxy:3128" /></div>
       <div><Label hint="one name = command per line">MCP servers</Label><Textarea value={x.mcp} onChange={(e) => onChange({ ...x, mcp: e.target.value })} rows={2} className="mono text-[12px]" placeholder="docs = npx -y @acme/docs-mcp" /></div>
       {harness && harness.kind && !["builtin", "plugin"].includes(harness.kind) ? <div className="text-[11.5px] leading-4 text-dim sm:col-span-2 lg:col-span-4">{harness.name} is a harness declared under Connections ({harness.kind === "acp" ? "an Agent Client Protocol agent" : "a command-line template"}).</div> : null}
@@ -288,7 +295,7 @@ export function ProfileEditor({ open, onOpenChange, initial, onSaved }: { open: 
                   {HUB_ADAPTERS.includes(c.adapter) ? <span /> : moreButton(`c${c.id}`, c.extra)}
                   <Button size="xs" variant="ghost" className="hover:text-danger" disabled={locked || d.coders.length === 1} onClick={() => setD({ ...d, coders: d.coders.filter((x) => x.id !== c.id) })}>remove</Button>
                 </div>
-                {more[`c${c.id}`] ? <div className={cn(locked && "pointer-events-none opacity-60")}><MoreFields x={c.extra} onChange={(x) => setCoder(c.id, { extra: x })} endpoints={endpoints} harness={adapters.find((a) => a.name === c.adapter)} /></div> : null}
+                {more[`c${c.id}`] ? <div className={cn(locked && "pointer-events-none opacity-60")}><MoreFields x={c.extra} onChange={(x) => setCoder(c.id, { extra: x })} endpoints={endpoints} harness={adapters.find((a) => a.name === c.adapter)} budget /></div> : null}
               </div>
             ))}
             <div>
@@ -367,6 +374,34 @@ export function ChatSetting({ settings, onChange }: { settings: AppSettings | nu
   );
 }
 
+/** The budget of every run that has no closer one: how many turns and tokens before it stops and asks you. */
+export function BudgetSetting({ settings, onChange }: { settings: AppSettings | null; onChange: (s: AppSettings) => void }) {
+  const [t, setT] = useState<BudgetText>(budgetText(settings?.budget));
+  useEffect(() => { setT(budgetText(settings?.budget)); }, [settings?.budget?.turns, settings?.budget?.tokens]);
+  const save = async () => {
+    const { budget, error } = budgetOf(t);
+    if (error) { toast.error(error); return; }
+    if ((budget.turns || 0) === (settings?.budget?.turns || 0) && (budget.tokens || 0) === (settings?.budget?.tokens || 0)) return;
+    try {
+      onChange(await api.setSettings({ budget }));
+      toast(sayBudget(budget) ? `Each run may use ${sayBudget(budget)}` : "Runs have no budget");
+    } catch (e) {
+      toast.error(String((e as Error).message));
+    }
+  };
+  return (
+    <Card className="px-4 py-2" data-budget-setting>
+      <form className="flex min-h-9 flex-wrap items-center gap-x-4 gap-y-2" onSubmit={(e) => { e.preventDefault(); save(); }}>
+        <span className="text-[13px] font-medium text-fg">Budget of a run</span>
+        <span className="flex items-center gap-1.5"><Input value={t.turns} onChange={(e) => setT({ ...t, turns: e.target.value })} onBlur={save} placeholder="no limit" className="h-8 w-[92px]" aria-label="turns" data-budget-turns /><span className="text-[12px] text-muted">turns</span></span>
+        <span className="flex items-center gap-1.5"><Input value={t.tokens} onChange={(e) => setT({ ...t, tokens: e.target.value })} onBlur={save} placeholder="no limit" className="h-8 w-[92px]" aria-label="tokens" data-budget-tokens /><span className="text-[12px] text-muted">tokens</span></span>
+        <button type="submit" className="hidden" />
+        <span className="min-w-0 flex-1 text-[12px] text-muted">At its budget a run stops and asks you for more. A project, a coder's definition, a specialist's pack or the run itself can set a closer one. Tokens are everything the model reads and writes, so think in millions.</span>
+      </form>
+    </Card>
+  );
+}
+
 export function ProfilesSection({ reloadLocal }: { reloadLocal?: () => Promise<void> }) {
   const agents = useStore((s) => s.agents);
   const [list, setList] = useState<SwarmProfile[] | null>(null);
@@ -401,7 +436,7 @@ export function ProfilesSection({ reloadLocal }: { reloadLocal?: () => Promise<v
         </div>
         <Button size="sm" variant="secondary" onClick={() => { setEditing(null); setOpen(true); }} data-new-profile>new profile</Button>
       </div>
-      <div className="mb-4"><ChatSetting settings={settings} onChange={setSettings} /></div>
+      <div className="mb-4 grid gap-2"><ChatSetting settings={settings} onChange={setSettings} /><BudgetSetting settings={settings} onChange={setSettings} /></div>
       {list === null ? null : list.length ? (
         <div className="grid gap-4" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(520px, 1fr))" }}>
           {list.map((p) => {

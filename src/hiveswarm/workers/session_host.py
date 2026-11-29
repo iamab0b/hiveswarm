@@ -164,7 +164,9 @@ def hook_settings(script: str, port: int, tid: str, headless: bool = False, scop
     hooks that carry standing orders; permissions and questions there follow Claude's own non-interactive rules.
     `scoped` (security testing) also sends every command and fetch through the hub before it runs, so one that
     names a host outside the project's declared targets is refused whatever the permission mode."""
-    cmd = f"python3 {shlex.quote(script)} {port} {tid}"
+    # The interpreter this worker runs on, by its path: `python3` on PATH is not always a Python. On a Mac without
+    # Apple's command line tools it is a stub that opens an installer, and the hook would never report.
+    cmd = f"{shlex.quote(sys.executable or 'python3')} {shlex.quote(script)} {port} {tid}"
     def h(timeout: int = 60, status: str | None = None, matcher: str | None = None) -> dict[str, Any]:
         entry: dict[str, Any] = {"type": "command", "command": cmd, "timeout": timeout}
         if status:
@@ -223,6 +225,9 @@ class Live:
     idle_reminded: bool = False
     reminded_at: float = 0.0
     screen_pending: str | None = None
+    usage: Any = None         # adapters.TokenCount over its transcript (Claude Code), for the hub's token budget
+    usage_unsent: int = 0
+    usage_sent_at: float = 0.0
 
 
 class SessionHost:
@@ -763,6 +768,7 @@ class SessionHost:
             return None
         if name == "Stop":
             live.turn = "idle"
+            self._report_usage(live, force=True)
             self.post_event(tid, kind="turn", turn="idle", summary="finished its turn and is waiting for you")
             return None
         if name == "StopFailure":
@@ -899,16 +905,33 @@ class SessionHost:
                 pass
             except Exception as e:
                 log.debug("tail error: %s", e)
+            self._report_usage(live)
             time.sleep(1.0)
+        self._report_usage(live, force=True)
+
+    def _report_usage(self, live: Live, force: bool = False, every: float = 3.0) -> None:
+        """Tell the hub how many tokens the session used since the last report; it holds the budget and decides."""
+        if live.usage_unsent <= 0 or (not force and time.monotonic() - live.usage_sent_at < every):
+            return
+        n, live.usage_unsent = live.usage_unsent, 0
+        live.usage_sent_at = time.monotonic()
+        self.post_event(live.tid, kind="usage", tokens=n)
 
     def _transcript_line(self, live: Live, line: str, parser: Any) -> None:
         try:
             d = json.loads(line)
         except Exception:
             return
-        if not isinstance(d, dict) or d.get("isSidechain"):
+        if not isinstance(d, dict):
             return
         t = d.get("type")
+        if t == "assistant":
+            # every model call counts towards a token budget, a sub-agent's (a sidechain line) included
+            if live.usage is None:
+                live.usage = adapters.TokenCount()
+            live.usage_unsent += live.usage.add(d.get("message"))
+        if d.get("isSidechain"):
+            return
         if t == "user":
             content = (d.get("message") or {}).get("content")
             if isinstance(content, str) and content.strip():

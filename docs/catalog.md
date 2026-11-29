@@ -4,7 +4,17 @@ A **specialist** is a role card plus the skills it needs: a code reviewer, a tes
 
 Specialists come in **packs**. Five ship with Hiveswarm and you can import more. **Nothing is on by default**: a pack does nothing until you turn it on under Control → Catalog, and even then a specialist costs nothing until a run uses it, because its card and skills are loaded into that one run only.
 
-![The catalog on the Control tab](screenshots/23-catalog.png)
+![The catalog on the Control tab, with a pack open](screenshots/23-catalog.png)
+
+## Turning a pack on, and choosing from it
+
+Switching a pack on asks **which of its specialists** you want: all of them are ticked, untick the ones you do not need, or use *all* and *none*. Afterwards each specialist in an open pack has a switch of its own, and *choose* opens the same dialog again. Switching the last one off turns the pack off; turning a pack off and on again keeps your choice.
+
+![Choosing which specialists of a pack are on](screenshots/24-catalog-choose.png)
+
+A specialist that is off is not offered when work is started, is not a candidate in a staffing question, and cannot be named by a lead (`hm_specialists` lists only what is on).
+
+Each specialist has a one-line **summary** in the list (click its name for the whole role card). The packs that ship carry summaries written for them; for an imported pack the summary is the first sentence of the card's description, or `summary = "…"` under `[specialists.<name>]` in its `pack.toml`.
 
 ## The packs that ship
 
@@ -16,12 +26,19 @@ Specialists come in **packs**. Five ship with Hiveswarm and you can import more.
 | `security-testing` | mapper, scanner operator, finding verifier, reporter, retester: tests your own running system and files what it finds (see below) | written for Hiveswarm |
 | `product-team` | product manager, architect, project manager, QA engineer: takes an idea to requirements, a design and issues in dependency order, then tests what gets built | written for Hiveswarm; the order of work follows the procedure [MetaGPT](https://github.com/FoundationAgents/MetaGPT) describes, with none of its code or prompts |
 
-Each ECC pack carries ECC's license file and the revision it was copied from in its `pack.toml`; `scripts/build-catalog.py` rebuilds them from an ECC checkout. `hm catalog` lists the packs, `hm catalog list core` its specialists, `hm catalog on core` and `hm catalog off core` switch one. In `config.toml` on the hub:
+Each ECC pack carries ECC's license file and the revision it was copied from in its `pack.toml`; `scripts/build-catalog.py` rebuilds them from an ECC checkout. `hm catalog` lists the packs, `hm catalog list core` its specialists with what is on, `hm catalog on core` and `hm catalog off core` switch one, and `hm catalog on core --only planner,code-reviewer` turns on those two. In `config.toml` on the hub:
 
 ```toml
 [catalog]
 packs = ["core", "product-team"]
+
+[catalog.only]
+core = ["planner", "code-reviewer"]
 ```
+
+A pack that has no line under `[catalog.only]` has all of its specialists on. `POST /catalog/packs/<name>` takes `{"enabled": true, "specialists": ["planner", "code-reviewer"]}`.
+
+A pack can also set a [budget](budgets.md) for every run of its specialists, with `[budget]` in its `pack.toml`. `security-testing` ships with `turns = 40`.
 
 ## Using a specialist
 

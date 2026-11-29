@@ -60,10 +60,11 @@ _COLUMNS = {
     "agents": [("capacity", "INTEGER NOT NULL DEFAULT 1"), ("desired_capacity", "INTEGER"), ("provider", "TEXT"),
                ("model", "TEXT"), ("effort", "TEXT"), ("configured", "INTEGER"), ("profile", "TEXT"), ("context", "INTEGER")],
     "tasks": [("kind", "TEXT NOT NULL DEFAULT 'task'"), ("session", "TEXT"), ("preferred_agent", "TEXT"), ("flags", "TEXT"),
-              ("issue_id", "TEXT"), ("merged_at", "INTEGER"), ("specialist", "TEXT")],
+              ("issue_id", "TEXT"), ("merged_at", "INTEGER"), ("specialist", "TEXT"), ("budget", "TEXT")],
     "attempts": [("steps", "INTEGER"), ("step_avg_s", "REAL"), ("step_p90_s", "REAL"), ("step_max_s", "REAL"),
                  ("slow_steps", "INTEGER"), ("silence_max_s", "REAL"), ("first_action_s", "REAL"), ("think_avg_s", "REAL"),
                  ("ruleset", "TEXT"), ("lines_changed", "INTEGER"), ("untested", "INTEGER"), ("handoff", "TEXT")],
+    "issues": [("recap", "TEXT"), ("suggestion", "TEXT")],
 }
 
 

@@ -6,54 +6,65 @@ revision = "4adeee6732a12d1540f49a4d50a38ce8c97f9a53"
 notice = "Role cards and skills from ECC by Affaan Mustafa, MIT license, copied unchanged; see LICENSE in this folder."
 
 [specialists.python-reviewer]
+summary = "Reviews Python for idiom, type hints, security and performance."
 roles = ["review", "backend"]
 skills = ["python-patterns", "python-testing"]
 harness = "claude_code"
 model = "sonnet"
 
 [specialists.typescript-reviewer]
+title = "TypeScript reviewer"
+summary = "Reviews TypeScript and JavaScript for type safety and async correctness."
 roles = ["review", "frontend", "backend"]
 skills = ["typescript-patterns"]
 harness = "claude_code"
 model = "sonnet"
 
 [specialists.react-reviewer]
+summary = "Reviews React components for hooks, rendering, accessibility and security."
 roles = ["review", "frontend"]
 skills = ["react-patterns", "react-testing"]
 harness = "claude_code"
 model = "sonnet"
 
 [specialists.go-reviewer]
+summary = "Reviews Go for idiom, concurrency and error handling."
 roles = ["review", "backend"]
 skills = ["golang-patterns", "golang-testing"]
 harness = "claude_code"
 model = "sonnet"
 
 [specialists.go-build-resolver]
+summary = "Fixes Go build, vet and lint errors with minimal changes."
 roles = ["build"]
 skills = ["golang-patterns"]
 harness = "claude_code"
 model = "sonnet"
 
 [specialists.rust-reviewer]
+summary = "Reviews Rust for ownership, lifetimes, unsafe code and idiom."
 roles = ["review", "backend"]
 skills = ["rust-patterns", "rust-testing"]
 harness = "claude_code"
 model = "sonnet"
 
 [specialists.rust-build-resolver]
+summary = "Fixes cargo build, borrow-checker and dependency errors."
 roles = ["build"]
 skills = ["rust-patterns"]
 harness = "claude_code"
 model = "sonnet"
 
 [specialists.java-reviewer]
+summary = "Reviews Java in Spring Boot and Quarkus projects."
 roles = ["review", "backend"]
 skills = ["java-coding-standards"]
 harness = "claude_code"
 model = "sonnet"
 
 [specialists.cpp-reviewer]
+title = "C++ reviewer"
+summary = "Reviews C++ for memory safety, modern idiom and concurrency."
 roles = ["review"]
 skills = ["cpp-coding-standards", "cpp-testing"]
 harness = "claude_code"

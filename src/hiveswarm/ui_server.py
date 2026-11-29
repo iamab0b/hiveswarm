@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -12,7 +13,6 @@ import re
 import secrets
 import shutil
 import signal
-import socket
 import struct
 import subprocess
 import termios
@@ -25,7 +25,7 @@ import httpx
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 
-from . import netlog
+from . import machine, netlog
 
 log = logging.getLogger("hiveswarm.ui")
 
@@ -47,7 +47,7 @@ class Settings:
         cfg = _worker_cfg()
         self.daemon = (os.environ.get("HIVESWARM_URL") or cfg.get("daemon_url") or "http://127.0.0.1:7778").rstrip("/")
         self.token = os.environ.get("HIVESWARM_TOKEN") or cfg.get("token") or ""
-        self.hostname = socket.gethostname()
+        self.hostname = machine.name()
         self.tmux = bool(shutil.which("tmux"))
 
 
@@ -215,7 +215,7 @@ async def _adapter_info() -> list[dict[str, Any]]:
     for h in declared:
         if not h.get("declared") or h.get("error") or h["name"] in have:
             continue
-        out.append({"name": h["name"], "installed": bool(shutil.which(str(h.get("binary") or h["name"]))), "efforts": h.get("efforts") or [],
+        out.append({"name": h["name"], "installed": bool(adapters.which(h.get("binary") or h["name"])), "efforts": h.get("efforts") or [],
                     "effort_supported": bool(h.get("effort")), "models": h.get("models") or [], "models_from": "harness" if h.get("models") else None,
                     "kind": h.get("kind"), "sessions": bool(h.get("sessions")), "chat": bool(h.get("chat")), "declared": True})
     for o in out:
@@ -244,7 +244,7 @@ async def local_agents() -> dict[str, Any]:
         binary = acfg.get("binary") or adapters.BINARIES.get(adapter, name)
         rows.append({"name": name, "adapter": adapter, "model": acfg.get("model"), "effort": acfg.get("effort"),
                      "concurrency": int(acfg.get("concurrency", 1)), "enabled": acfg.get("enabled", True) is not False,
-                     "installed": bool(shutil.which(binary)), "binary": binary, "profile": acfg.get("profile") or None})
+                     "installed": bool(adapters.which(binary)), "binary": binary, "profile": acfg.get("profile") or None})
     return {"ok": True, "path": str(path), "host": S.hostname, "profiles": rows, "agents": rows, "adapters": await _adapter_info()}
 
 
@@ -435,7 +435,7 @@ async def _start_materialize() -> None:
 @app.get("/api/local/harnesses")
 async def local_harnesses() -> dict[str, Any]:
     """Every harness the hub knows, with whether its command is installed on this machine."""
-    import shutil as _sh
+    from .workers import adapters
     try:
         rows = (await _fetch("/harnesses")).get("harnesses") or []
     except Exception as e:
@@ -443,8 +443,54 @@ async def local_harnesses() -> dict[str, Any]:
     out = []
     for h in rows:
         binary = h.get("binary") or h["name"]
-        out.append({**{k: v for k, v in h.items() if k != "spec"}, "spec": h.get("spec"), "installed": bool(binary and _sh.which(str(binary)))})
-    return {"ok": True, "harnesses": out, "host": socket.gethostname()}
+        out.append({**{k: v for k, v in h.items() if k != "spec"}, "spec": h.get("spec"), "installed": bool(adapters.which(binary))})
+    return {"ok": True, "harnesses": out, "host": machine.name()}
+
+
+# ── the ACP registry: agents this machine can install ──
+
+@app.get("/api/local/registry")
+async def local_registry(q: str | None = None, refresh: bool = False) -> dict[str, Any]:
+    """The agents the Agent Client Protocol registry lists, with how each would be installed on this machine and
+    what is installed already."""
+    from . import registry
+    try:
+        return {"ok": True, "host": machine.name(), **await asyncio.to_thread(registry.listing, q, refresh)}
+    except registry.RegistryError as e:
+        return {"ok": False, "reason": str(e)[:300], "agents": [], "host": machine.name()}
+
+
+@app.post("/api/local/registry/install")
+async def local_registry_install(request: Request) -> dict[str, Any]:
+    """Install an agent from the registry on this machine, declare it on the hub as a harness and bring this
+    machine's worker.toml in step, so it can be chosen in a profile at once."""
+    from . import registry
+    body = await request.json()
+    try:
+        got = await asyncio.to_thread(registry.install, str(body.get("id") or ""), body.get("how") or None, bool(body.get("allow_unverified")))
+    except registry.RegistryError as e:
+        return {"ok": False, "reason": str(e)[:400]}
+    except Exception as e:
+        log.exception("registry install failed")
+        return {"ok": False, "reason": f"the install failed: {e}"[:400]}
+    name = str(body.get("name") or got["name"])
+    r = await client().post("/harnesses", json={"name": name, **got["spec"]})
+    if r.status_code >= 400:
+        detail = (r.json().get("detail") if r.headers.get("content-type", "").startswith("application/json") else r.text) or r.reason_phrase
+        return {"ok": False, "installed": True, "reason": f"installed here, but the hub did not take it as a harness: {str(detail)[:300]}", **got}
+    with contextlib.suppress(Exception):
+        await _materialize_now()
+    return {"ok": True, **got, "name": name, "host": machine.name()}
+
+
+@app.delete("/api/local/registry/{agent_id}")
+async def local_registry_remove(agent_id: str) -> dict[str, Any]:
+    """Take an installed agent off this machine. Its harness stays declared on the hub until you remove it there."""
+    from . import registry
+    try:
+        return await asyncio.to_thread(registry.remove, agent_id)
+    except registry.RegistryError as e:
+        return {"ok": False, "reason": str(e)[:300]}
 
 
 @app.post("/api/local/endpoints/probe")

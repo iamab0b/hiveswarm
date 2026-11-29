@@ -4,6 +4,7 @@ license = "MIT"
 notice = "Written for Hiveswarm. The order of work (requirements, design, task breakdown, code, test) follows the standard operating procedure described by MetaGPT (https://github.com/FoundationAgents/MetaGPT, MIT); no MetaGPT code or prompts are included."
 
 [specialists.product-manager]
+summary = "Turns an idea into requirements: goals, user stories, priorities."
 title = "Product manager"
 roles = ["product", "planning"]
 skills = ["product-procedure"]
@@ -11,6 +12,7 @@ harness = "claude_code"
 model = "opus"
 
 [specialists.architect]
+summary = "Turns requirements into a design: approach, files, interfaces."
 title = "System architect"
 roles = ["architecture", "planning"]
 skills = ["product-procedure"]
@@ -18,6 +20,7 @@ harness = "claude_code"
 model = "opus"
 
 [specialists.project-manager]
+summary = "Breaks a design into issues in dependency order."
 title = "Project manager"
 roles = ["planning"]
 skills = ["product-procedure"]
@@ -25,6 +28,7 @@ harness = "claude_code"
 model = "sonnet"
 
 [specialists.qa-engineer]
+summary = "Tests what was built against the requirements and files what fails."
 title = "QA engineer"
 roles = ["testing", "review"]
 skills = ["product-procedure"]

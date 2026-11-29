@@ -37,9 +37,17 @@ def test_packs_ship_with_attribution_and_parse():
     assert [s["name"] for s in packs["security-testing"]["specialists"]] == ["mapper", "operator", "reporter", "retester", "verifier"]
     assert [s["name"] for s in packs["product-team"]["specialists"]] == ["architect", "product-manager", "project-manager", "qa-engineer"]
     for p in packs.values():
+        assert p["only"] is None and p["on"] == 0
         for s in p["specialists"]:
             assert s["description"] and s["roles"], s["id"]
             assert set(s["skills"]) <= set(p["skills"]), s["id"]
+            # one short line for a list: written for every specialist that ships, never the long card text
+            assert 20 <= len(s["summary"]) <= 100 and s["summary"].endswith(".") and "PROACTIVELY" not in s["summary"], s["id"]
+    long = "Reviews changes. " + "Use PROACTIVELY whenever anything at all happens anywhere in the repository. " * 4
+    assert catalog.summarise(long) == "Reviews changes."
+    cut = catalog.summarise("A reviewer of every conceivable kind of change that could possibly be made to a codebase by anyone at any time of day or night")
+    assert len(cut) <= 111 and cut.endswith("…") and not cut[:-1].endswith(" ")
+    assert catalog.summarise("") == ""
     reviewer = catalog.find("core/code-reviewer", cfg)
     assert reviewer["skills"] == ["coding-standards", "error-handling"] and reviewer["suggested"]["model"] == "sonnet"
     text = catalog.card(reviewer)
@@ -162,6 +170,62 @@ def test_a_specialist_is_loaded_into_one_run(stack, tmp_path):
 
 
 @needs_tmux
+def test_choosing_which_specialists_of_a_pack_are_on(stack):
+    import subprocess
+    import sys
+
+    def cfg() -> dict:
+        return tomllib.loads((stack.home / "config.toml").read_text()).get("catalog") or {}
+
+    def core() -> dict:
+        return next(p for p in stack.get("/catalog")["packs"] if p["name"] == "core")
+
+    everyone = [s["name"] for s in core()["specialists"]]
+    repo = make_repo(stack.home / "repos" / "picky")
+    stack.post("/projects", {"name": "picky", "repo_path": str(repo)})
+    try:
+        r = stack.post("/catalog/packs/core", {"enabled": True, "specialists": ["planner", "code-reviewer"]})
+        assert r["enabled"] == ["core"] and r["pack"]["only"] == ["code-reviewer", "planner"] and r["pack"]["on"] == 2
+        assert cfg() == {"packs": ["core"], "only": {"core": ["code-reviewer", "planner"]}}
+        on = {s["name"]: s["enabled"] for s in core()["specialists"]}
+        assert [n for n, v in on.items() if v] == ["code-reviewer", "planner"]
+        listed = [s["id"] for s in stack.get("/catalog/specialists", enabled="true")["specialists"]]
+        assert listed == ["core/code-reviewer", "core/planner"], "only the chosen ones are offered"
+        off = stack.http.post("/tasks", json={"project": "picky", "spec": "Write tests first", "specialist": "core/tdd-guide"})
+        assert off.status_code == 400 and "switched off in the core pack" in off.json()["detail"]
+        assert stack.http.post("/tasks", json={"project": "picky", "spec": "Review", "specialist": "core/code-reviewer"}).status_code == 200
+
+        bad = stack.http.post("/catalog/packs/core", json={"enabled": True, "specialists": ["planner", "nobody"]})
+        assert bad.status_code == 400 and "nobody" in bad.json()["detail"]
+        none = stack.http.post("/catalog/packs/core", json={"enabled": True, "specialists": []})
+        assert none.status_code == 400 and "at least one" in none.json()["detail"]
+
+        # off keeps the choice, and on without a choice brings it back
+        assert stack.post("/catalog/packs/core", {"enabled": False})["enabled"] == []
+        assert cfg()["only"] == {"core": ["code-reviewer", "planner"]} and core()["on"] == 0
+        assert stack.post("/catalog/packs/core", {"enabled": True})["pack"]["on"] == 2
+
+        # a staffing answer that picks a specialist which is off turns that one on, and only that one
+        asked = stack.post("/staffing", {"project": "picky", "role": "testing", "need": "tests first", "asked_by": "lead"})
+        stack.post(f"/staffing/{asked['request_id']}/answer", {"kind": "specialist", "specialist": "core/tdd-guide"})
+        assert core()["only"] == ["code-reviewer", "planner", "tdd-guide"]
+
+        env = stack.env
+        out = subprocess.run([sys.executable, "-m", "hiveswarm.cli", "catalog", "on", "core", "--only", "planner"], env=env, capture_output=True, text=True)
+        assert out.returncode == 0 and "core: only planner" in out.stdout, out.stderr
+        listing = subprocess.run([sys.executable, "-m", "hiveswarm.cli", "catalog", "list", "core"], env=env, capture_output=True, text=True).stdout
+        assert "(1 of 12 on)" in listing and "on  core/planner" in listing and "off core/tdd-guide" in listing
+        assert "Breaks a feature or refactor into an ordered" in listing, "the list shows the one-line summaries"
+
+        # naming every specialist is the same as naming none: the choice is dropped
+        assert stack.post("/catalog/packs/core", {"enabled": True, "specialists": everyone})["pack"]["only"] is None
+        assert cfg() == {"packs": ["core"]}
+    finally:
+        stack.http.post("/catalog/packs/core", json={"enabled": True, "specialists": everyone})
+        stack.http.post("/catalog/packs/core", json={"enabled": False})
+        stack.http.delete("/projects/picky")
+
+
 def test_security_testing_runs_only_in_scope_and_only_with_your_yes(stack):
     repo = make_repo(stack.home / "repos" / "guarded")
     stack.post("/projects", {"name": "guarded", "repo_path": str(repo)})

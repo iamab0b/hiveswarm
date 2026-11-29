@@ -20,7 +20,7 @@ One per project. From left to right:
 
 ![A project's workspace: chat agent, lead, and the agents it spawned](screenshots/03-workspace.png)
 
-The splits are weighted, not equal. The chat agent and the lead share most of the window. An agent in its own terminal gets a full tile, headless work a small one that streams its output. A tile that needs you (an approval, a question, a flag) grows and says so in its title line; that panel is the only accent-coloured thing in the workspace. Everything stays viewable:
+The splits are weighted, not equal. The chat agent and the lead share most of the window. An agent in its own terminal gets a full tile, headless work a small one that streams its output. A tile that needs you (an approval, a question, a flag, a [budget](budgets.md) it has reached) grows and says so in its title line; that panel is the only accent-coloured thing in the workspace. Everything stays viewable:
 
 | | |
 |---|---|
@@ -77,7 +77,7 @@ In the desktop app there is no menu on Windows and Linux, so <kbd>Ctrl</kbd>+<kb
 
 ![The Control tab](screenshots/07-control.png)
 
-- **Projects.** Every project with its key, its profile, what it is doing and whether anything in it needs you. *open* goes to its workspace. *settings* holds the rest of a project: its [profile](profiles.md) and lane counts (or its roster when it has no profile), its [ruleset](craft.md), the plan on file, its standing orders, who it remembers for which kind of work and its security-testing targets ([catalog.md](catalog.md)), the deferred ledger, where its files are, and removing it. *new project* makes an empty one and opens its workspace.
+- **Projects.** Every project with its key, its profile, what it is doing and whether anything in it needs you. *open* goes to its workspace. *settings* holds the rest of a project: its [profile](profiles.md) and lane counts (or its roster when it has no profile), its [ruleset](craft.md), the plan on file, its standing orders, who it remembers for which kind of work and its security-testing targets ([catalog.md](catalog.md)), the [budget](budgets.md) of each of its runs, the deferred ledger, where its files are, and removing it. *new project* makes an empty one and opens its workspace.
 - **Connections.** The agent CLIs on this machine, whether each is signed in, the command that fixes it when it is not, and how many lanes share that sign-in; hub lanes (a local model); and below them the API endpoints and the harnesses you declared ([connections.md](connections.md)).
 - **Profiles.** The chat agent's harness and model, and the profiles: which agent definition leads a project and which ones code its tasks, with lanes per coder. *more* on a row opens the rest of a definition (endpoint, context length, permission mode, timeout, flags, environment). One profile can be the default.
 - **Catalog.** The packs of specialists, which are on, and importing one ([catalog.md](catalog.md)).

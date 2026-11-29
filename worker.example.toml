@@ -10,6 +10,7 @@ local_projects = "~/hiveswarm"      # a fast-forwarded copy of every project's b
 poll_seconds = 5
 keep_worktrees = false
 hook_port = 7791                    # Claude Code hooks call back here; 0 picks a free port
+# acp_registry = "https://…/registry.json"      # another registry of ACP agents than the public one (docs/connections.md)
 
 [agents.claude_code]
 adapter = "claude_code"

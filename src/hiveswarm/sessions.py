@@ -27,7 +27,7 @@ def chat_agent_id(host: str) -> str:
 
 PERMISSION_MODES = ("auto", "acceptEdits", "bypass", "ask")  # ask: nothing is approved for you
 TURNS = ("starting", "working", "waiting", "idle", "exited")
-ATTENTION_KINDS = ("permission", "question", "usage_limit", "input", "failed", "handoff")
+ATTENTION_KINDS = ("permission", "question", "usage_limit", "budget", "input", "failed", "handoff")
 
 RISK_QUESTIONS: dict[str, Any] = {
     "risk": {
@@ -284,7 +284,7 @@ def inbox(limit: int = 100) -> list[dict[str, Any]]:
             item["attention"] = {"kind": "failed", "summary": _fail_reason(r["id"], "task failed after all attempts"),
                                  "since": r["updated_at"]}
             out.append(item)
-    order = {"question": 0, "permission": 1, "directive": 2, "stalled": 3, "input": 4, "usage_limit": 5, "untested": 6, "handoff": 7, "failed": 8}
+    order = {"question": 0, "permission": 1, "budget": 2, "directive": 2, "stalled": 3, "input": 4, "usage_limit": 5, "untested": 6, "handoff": 7, "failed": 8}
     out.sort(key=lambda x: (order.get(x["attention"]["kind"], 9), x["attention"].get("since") or 0))
     return out[:limit]
 

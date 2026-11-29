@@ -3,12 +3,13 @@ import { toast } from "sonner";
 import { Trash2 } from "lucide-react";
 import { api } from "@/lib/api";
 import { useStore } from "@/lib/store";
-import type { Task } from "@/lib/types";
+import type { Budget, Task } from "@/lib/types";
 import { agentLabel, cn, sessionOf } from "@/lib/utils";
 import { Button } from "./ui/button";
 import { Dialog, DialogBody, DialogContent, DialogFooter, DialogHeader } from "./ui/dialog";
 import { Input, Label, Select, Switch, Textarea } from "./ui/fields";
 import { act } from "./actions";
+import { BudgetFields, budgetOf, budgetText, type BudgetText } from "./Budget";
 import { KEY_HELP, WORK_KEYS } from "@/lib/keys";
 
 const PERMS = [
@@ -60,10 +61,14 @@ export function RosterPicker({ project }: { project: string }) {
 export function RetryDialog({ task, lastError, open, onOpenChange }: { task: Task | null; lastError?: string; open: boolean; onOpenChange: (o: boolean) => void }) {
   const [spec, setSpec] = useState("");
   const [acc, setAcc] = useState("");
+  const [budget, setBudget] = useState<BudgetText>({ turns: "", tokens: "" });
   useEffect(() => {
     if (open && task) {
       setSpec(task.kind === "session" ? "" : task.spec);
       setAcc(task.acceptance || "");
+      let was: Budget = {};
+      try { was = task.budget ? JSON.parse(task.budget) : {}; } catch { was = {}; }
+      setBudget(budgetText(was));
     }
   }, [open, task?.id]);
   if (!task) return null;
@@ -88,10 +93,19 @@ export function RetryDialog({ task, lastError, open, onOpenChange }: { task: Tas
             <Label hint="exits 0 when done">Acceptance</Label>
             <Input className="mono text-[12px]" value={acc} onChange={(e) => setAcc(e.target.value)} placeholder="python3 -m pytest -q" />
           </div>
+          <div data-retry-budget>
+            <BudgetFields value={budget} onChange={setBudget} />
+            <div className="mt-1 text-[11.5px] leading-4 text-dim">The budget of this attempt. Empty fields use what the project or the app sets.{isSession ? " A reopened session keeps the turns and tokens it has used." : ""}</div>
+          </div>
         </DialogBody>
         <DialogFooter>
           <Button variant="ghost" onClick={() => onOpenChange(false)}>Cancel</Button>
-          <Button variant="primary" onClick={async () => { await act.retry(task.id, isSession ? (spec.trim() || null) : spec, acc.trim() || null); onOpenChange(false); }}>
+          <Button variant="primary" onClick={async () => {
+            const asked = budgetOf(budget);
+            if (asked.error) { toast.error(asked.error); return; }
+            await act.retry(task.id, isSession ? (spec.trim() || null) : spec, acc.trim() || null, asked.budget);
+            onOpenChange(false);
+          }}>
             {isSession ? "Reopen" : "Retry"}
           </Button>
         </DialogFooter>

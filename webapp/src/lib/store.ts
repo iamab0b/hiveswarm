@@ -208,11 +208,11 @@ export const useStore = create<State>((set, get) => ({
             const key = `${it.id}:${it.attention.kind}:${it.attention.since || 0}`;
             if (seen.has(key)) continue;
             seen.add(key);
-            if (["question", "permission", "usage_limit"].includes(it.attention.kind)) {
+            if (["question", "permission", "usage_limit", "budget"].includes(it.attention.kind)) {
               notices.push({
                 id: key,
                 kind: it.attention.kind,
-                title: it.attention.kind === "permission" ? "Needs approval" : it.attention.kind === "question" ? "Asks you" : "Usage limit",
+                title: it.attention.kind === "permission" ? "Needs approval" : it.attention.kind === "question" ? "Asks you" : it.attention.kind === "budget" ? "Budget reached" : "Usage limit",
                 body: `${it.project === HOME ? "Home" : it.project} · ${firstLine(it.attention.summary, 80)}`,
                 taskId: it.id,
                 ts: Date.now(),

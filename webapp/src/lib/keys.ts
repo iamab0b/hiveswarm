@@ -81,5 +81,6 @@ export const WORK_KEYS: [string, string][] = [
   ["G then I  M  R  A", "go to Inbox, My issues, Reviews, All issues"],
   ["G then T  B  G  W  D", "go to Triage, Issues, Goals, Waves, Pages of the current project"],
   ["1  2  3  H", "in Triage: accept, decline, mark duplicate, snooze"],
+  ["Y", "in Triage: do what the first pass suggested"],
   ["E  U  H", "in the Inbox: archive, mark unread, snooze"],
 ];

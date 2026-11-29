@@ -86,6 +86,8 @@ def expand(template: list[Any], vals: dict[str, str]) -> list[str]:
             if out and out[-1].startswith("-") and el.strip() == "{" + known[0] + "}":
                 out.pop()
             continue
+        if not names and el.startswith("~/"):
+            el = os.path.expanduser(el)  # a path under the home directory (an agent installed from the ACP registry)
         out.append(PLACEHOLDER.sub(lambda m: vals.get(m.group(1), m.group(0)), el))
     return out
 

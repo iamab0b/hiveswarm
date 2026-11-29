@@ -44,7 +44,7 @@ function StaffingCard({ r, onDone }: { r: StaffingRequest; onDone: () => void })
       <div className="mt-1 text-[13px] leading-5 text-muted">{r.asked_by ? `${agentLabel(r.asked_by)} asks` : "The lead asks"}{r.need ? `: ${r.need}` : ". It has no agent suited to this."}</div>
       <div className="mt-4 grid gap-3">
         <Select value={choice} onChange={setChoice} options={options} />
-        {spec ? <div className="rounded-md border border-border bg-surface-2 px-3 py-2 text-[12px] leading-[18px] text-muted">{spec.description}{spec.scoped ? <span className="text-fg"> This one tests a running system: each run still needs your approval and the project's declared targets.</span> : null}</div> : null}
+        {spec ? <div className="rounded-md border border-border bg-surface-2 px-3 py-2 text-[12px] leading-[18px] text-muted">{spec.summary || spec.description}{spec.scoped ? <span className="text-fg"> This one tests a running system: each run still needs your approval and the project's declared targets.</span> : null}</div> : null}
         {choice.startsWith("s:") ? (
           <div className="grid grid-cols-[110px_1fr] items-center gap-2 text-[12.5px]"><span className="text-muted">on which agent</span>
             <Select value={on} onChange={setOn} options={[{ value: "any", label: "Whichever the router picks" }, ...r.candidates.agents.map((a) => ({ value: a.agent_id, label: agentLabel(a.agent_id), hint: [a.model, a.effort].filter(Boolean).join(" · ") }))]} /></div>

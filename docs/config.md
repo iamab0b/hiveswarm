@@ -97,6 +97,8 @@ The token is not in the file: set `HIVESWARM_TOKEN` (in `~/.hiveswarm/env`). Wit
 | `prefix` | from the name | the key prefix of the project's issues (`ORB` gives `ORB-12`): letters and digits, up to eight, starting with a letter. Read once, when the project gets its first issue ([work.md](work.md)) |
 | `staffing` | `{}` | who does which kind of work, remembered from your answers to the lead's staffing question (`[projects.<name>.staffing]`, `review = "specialist:core/code-reviewer"`); the project's settings list them ([catalog.md](catalog.md)) |
 | `security.targets` | `[]` | what the security-testing pack may touch in this project: `localhost`, loopback and private addresses or networks, with an optional port. Empty means security testing cannot run ([catalog.md](catalog.md#security-testing)) |
+| `budget.turns`, `budget.tokens` | from `[budget]` | how much each run of this project may use before it stops and asks you (`[projects.<name>.budget]`; [budgets.md](budgets.md)) |
+| `triage.first_pass` | `suggest` | what the first pass over this project's triage does: `suggest`, `decide` (the lead's suggestion is carried out) or `off` (`[projects.<name>.triage]`; [work.md](work.md#the-first-pass)) |
 
 ### `[profiles.<name>]`
 
@@ -135,6 +137,15 @@ App-wide settings the Control tab writes (`GET/POST /settings`).
 | `chat.model`, `chat.effort` | the harness's own | its model and reasoning effort |
 | `chat.endpoint`, `chat.context`, `chat.flags`, `chat.env`, `chat.mcp_servers` | none | the rest of an agent definition, as above |
 
+### `[budget]`
+
+| key | default | |
+|---|---|---|
+| `turns` | none | how many turns a run may take before it stops and asks you ([budgets.md](budgets.md)) |
+| `tokens` | none | how many tokens it may use: everything the model reads and writes, so think in millions |
+
+A project (`[projects.<name>.budget]`), a coder's definition (`max_turns`, `max_tokens`), a specialist's pack and a single run can each set a closer one. `hm budget` and Control → Profiles write this table.
+
 ### `[endpoints.<name>]`, `[harnesses.<name>]`
 
 API endpoints and harnesses declared without code; the Control tab's Connections section writes them ([connections.md](connections.md) has every key and examples).
@@ -150,6 +161,7 @@ API endpoints and harnesses declared without code; the Control tab's Connections
 | key | default | |
 |---|---|---|
 | `packs` | `[]` | the packs of specialists that are turned on ([catalog.md](catalog.md)). Nothing is on by default |
+| `only` | `{}` | per pack, the specialists that are on when not all of them are (`[catalog.only]`, `core = ["planner", "code-reviewer"]`). A pack without a line has all of its specialists on |
 
 ### `[rulesets]`
 
@@ -189,6 +201,7 @@ Optional hub-local lanes for a machine that runs a model itself. Either takes `c
 | `local_sync_seconds` | `60` | how often local copies check the hub for moved branches |
 | `keep_worktrees` | `false` | keep finished worktrees for inspection |
 | `hook_port` | `7791` | Claude Code hooks call back here; `0` picks a free port |
+| `acp_registry` | the public registry | where `hm registry` and the app read the list of ACP agents from; another registry of the same format ([connections.md](connections.md#agents-from-the-acp-registry)) |
 
 ### `[agents.<name>]`
 
@@ -210,7 +223,7 @@ The table name is the agent id shown everywhere; `adapter` picks the implementat
 | `sandbox` | `workspace-write` | codex | `codex exec --sandbox …` |
 | `force` | `false` | cursor | `cursor-agent --force` |
 | `yolo` | `true` | gemini | `gemini --yolo` |
-| `pty` | `false` | antigravity | run under a pseudo-terminal |
+| `pty` | `true` | antigravity | run under a pseudo-terminal (`script`, in the form the system has: util-linux or BSD) |
 | `base_url`, `api_format`, `key_env` | none | all | an API endpoint for this agent. A profile writes them from `[endpoints.*]`; in a hand-written table set them yourself |
 | `context`, `flags`, `env`, `mcp_servers` | none | all | as in an agent definition (above) |
 
@@ -251,4 +264,6 @@ Every worker running that agent checks for it every 10 seconds and sizes its lan
 | `HIVESWARM_ROLE` | which tools `hiveswarm-mcp` offers: unset for the lead's full set, `chat` for the [chat agent](chat.md#tools-of-the-chat-role)'s, `worker` for what a coder gets during a run (with `HIVESWARM_TASK` and `HIVESWARM_PROJECT`, which the worker sets) |
 | the variable an endpoint's `key_env` names | the API key of that endpoint, on the machine that runs the harness (put it in `~/.hiveswarm/env`) |
 | `HIVESWARM_NETLOG` | `0` turns off the per-request connection log (`~/.hiveswarm/logs/net-*.jsonl`) |
+| `HIVESWARM_HOST` | this machine's name in agent ids and on its sessions. By default the host name, and on macOS the name from System Settings (`scutil --get LocalHostName`), which does not change with the network. Set it only when that name is not stable either; changing it makes the hub see a new machine |
+| `HIVESWARM_ACP_REGISTRY` | the same as `acp_registry` in `worker.toml`, and wins over it |
 | `HIVEMIND_*` | the pre-rename names still work |

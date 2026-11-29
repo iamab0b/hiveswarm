@@ -1,8 +1,11 @@
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { toast } from "sonner";
+import { api } from "@/lib/api";
 import { useStore } from "@/lib/store";
+import type { Budget } from "@/lib/types";
 import { STATUS_NAME, catalogApi, work, type Goal, type IssueStatus, type Specialist } from "@/lib/work";
+import { BudgetFields, budgetOf, sayBudget, type BudgetText } from "../Budget";
 import { Button } from "../ui/button";
 import { Dialog, DialogBody, DialogContent, DialogFooter, DialogHeader } from "../ui/dialog";
 import { Input, Label, Select, Switch, Textarea } from "../ui/fields";
@@ -124,8 +127,12 @@ export function StartRunDialog({ issueKey, project, open, onOpenChange, initial,
   const [specs, setSpecs] = useState<Specialist[]>([]);
   const [targets, setTargets] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
+  const [budget, setBudget] = useState<BudgetText>({ turns: "", tokens: "" });
+  const [usual, setUsual] = useState<Budget | null>(null);
   useEffect(() => {
     if (!open) return;
+    setBudget({ turns: "", tokens: "" });
+    api.projectSettings(project).then((s) => setUsual({ ...s.budget_default, ...s.budget })).catch(() => setUsual(null));
     setAgent(initial?.agent || "none");
     setSpecialist(initial?.specialist || NONE);
     setNote(initial?.note || "");
@@ -136,10 +143,14 @@ export function StartRunDialog({ issueKey, project, open, onOpenChange, initial,
   }, [open, issueKey]);
   const spec = specs.find((s) => s.id === specialist);
   const scoped = !!spec?.scoped;
+  const usualNow = { ...(usual || {}), ...(spec?.budget || {}) };  // a specialist's pack sets a closer budget than the project
   const start = async () => {
+    const asked = budgetOf(budget);
+    if (asked.error) { toast.error(asked.error); return; }
     setBusy(true);
     try {
-      const r = await work.start(issueKey, { agent: agent === "none" ? null : agent, interactive: interactive || scoped, specialist: specialist === NONE ? "none" : specialist, note });
+      const r = await work.start(issueKey, { agent: agent === "none" ? null : agent, interactive: interactive || scoped, specialist: specialist === NONE ? "none" : specialist, note,
+        budget: asked.budget.turns || asked.budget.tokens ? asked.budget : null });
       if (r.ok) {
         toast(`${issueKey} is with ${agent === "none" ? "the router's pick" : agent}`, r.kind === "session" && r.run ? { action: { label: "Open its terminal", onClick: () => { setPendingFocus(r.run!); nav(`/p/${project}`); } } } : undefined);
         onStarted?.();
@@ -166,7 +177,7 @@ export function StartRunDialog({ issueKey, project, open, onOpenChange, initial,
               <Select value={specialist} onChange={setSpecialist} options={[{ value: NONE, label: "None" }, ...specs.map((s) => ({ value: s.id, label: s.title, hint: s.pack }))]} />
             </div>
           </div>
-          {spec ? <div className="rounded-md border border-border bg-surface-2 px-3 py-2 text-[12px] leading-[18px] text-muted">{spec.description}{spec.skills.length ? <span className="text-dim"> · skills: {spec.skills.join(", ")}</span> : null}</div> : null}
+          {spec ? <div className="rounded-md border border-border bg-surface-2 px-3 py-2 text-[12px] leading-[18px] text-muted">{spec.summary || spec.description}{spec.skills.length ? <span className="text-dim"> · skills: {spec.skills.join(", ")}</span> : null}</div> : null}
           {scoped ? (
             <div className="rounded-md border border-accent/50 bg-surface-2 px-3 py-2 text-[12px] leading-[18px] text-fg" data-scope-note>
               This specialist tests a running system. It runs as a session in which every action waits for your approval, and only against this project's declared targets:{" "}
@@ -177,6 +188,10 @@ export function StartRunDialog({ issueKey, project, open, onOpenChange, initial,
             <Switch checked={interactive} onChange={setInteractive} label="In its own terminal (a session you can watch and steer) instead of a headless task" />
           )}
           <div><Label hint="added to the brief">Note for this run</Label><Textarea value={note} onChange={(e) => setNote(e.target.value)} rows={3} placeholder="Anything this attempt should do differently" /></div>
+          <div data-run-budget>
+            <BudgetFields value={budget} onChange={setBudget} placeholder={usualNow} />
+            <div className="mt-1 text-[11.5px] leading-4 text-dim">The budget of this run. At it the run stops and asks you for more{sayBudget(usualNow) ? `; left empty it gets the usual ${sayBudget(usualNow)}` : "; left empty it has none"}.</div>
+          </div>
         </DialogBody>
         <DialogFooter>
           <Button variant="ghost" onClick={() => onOpenChange(false)}>Cancel</Button>

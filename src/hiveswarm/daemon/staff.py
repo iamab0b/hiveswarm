@@ -35,7 +35,7 @@ def catalog_get() -> dict[str, Any]:
 def catalog_specialists(role: str | None = None, q: str | None = None, project: str | None = None, enabled: bool = False) -> dict[str, Any]:
     cfg = load_current()
     rows = catalog.specialists(cfg, role, q, only_enabled=enabled)
-    out = [{"id": s["id"], "title": s["title"], "description": s["description"][:300], "roles": s["roles"], "skills": s["skills"],
+    out = [{"id": s["id"], "title": s["title"], "summary": s["summary"], "description": s["description"][:300], "roles": s["roles"], "skills": s["skills"],
             "pack": s["pack"], "enabled": s["enabled"], "scoped": s["scoped"], "suggested": s.get("suggested") or {}} for s in rows]
     res: dict[str, Any] = {"specialists": out}
     if project:
@@ -56,11 +56,14 @@ def catalog_specialist(pack: str, name: str, project: str | None = None) -> dict
 
 class PackToggle(BaseModel):
     enabled: bool = True
+    specialists: list[str] | None = None   # which of the pack's specialists are on; left out keeps the choice on file
 
 
 @router.post("/catalog/packs/{name}")
 def catalog_toggle(name: str, b: PackToggle) -> dict[str, Any]:
-    return {"enabled": _guard(catalog.set_enabled, name, b.enabled)}
+    on = _guard(catalog.set_enabled, name, b.enabled, b.specialists)
+    pack = next(p for p in catalog.packs(load_current()) if p["name"] == name)
+    return {"enabled": on, "pack": _pack_view(pack)}
 
 
 class ImportIn(BaseModel):

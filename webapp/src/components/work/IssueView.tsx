@@ -12,7 +12,7 @@ import { Button } from "../ui/button";
 import { Input, Textarea, Tip } from "../ui/fields";
 import { Markdown } from "../ui/markdown";
 import { ConfirmDialog } from "../dialogs";
-import { Ghost, IssueKey, LabelChip, PRIORITY_CHOICES, Pick, PriorityIcon, ProgressBar, STATUS_CHOICES, StatusIcon, useAgentChoices } from "./bits";
+import { Ghost, IssueKey, LabelChip, PRIORITY_CHOICES, Pick, PriorityIcon, ProgressBar, STATUS_CHOICES, StatusIcon, SuggestionLine, useAgentChoices } from "./bits";
 import { StartRunDialog } from "./CreateIssue";
 
 const NONE = "__none__";
@@ -42,6 +42,7 @@ function eventText(e: IssueEvent): React.ReactNode {
     case "rolled": return <>rolled it from {v(d.from)} into {d.to ? v(d.to) : "no wave"}</>;
     case "rule": return <>triage rule <span className="text-fg">{v(d.rule)}</span> {d.do === "decline" ? "declined" : "accepted"} it</>;
     case "snoozed": return <>snoozed it</>;
+    case "suggested": return <>suggested: <span className="text-fg">{d.action === "duplicate" ? `duplicate of ${v(d.duplicate_of)}` : d.action === "decline" ? "decline" : `accept${d.priority ? ` as ${(PRIORITY_NAME[Number(d.priority)] || "").toLowerCase()}` : ""}`}</span>{e.body ? `: ${e.body}` : ""}</>;
     case "approval": return <span className="text-fg">{e.body}</span>;
     case "description": return <>edited the description</>;
     default: return <>changed {e.kind} to {v(d.to)}</>;
@@ -195,8 +196,10 @@ export function IssueView({ issueKey, compact, onClose }: { issueKey: string; co
             {issue.status === "triage" ? (
               <div className="mb-4 flex flex-wrap items-center gap-2 rounded-md border border-accent/50 bg-surface-2 px-3 py-2 text-[12.5px]" data-triage-banner>
                 <span className="text-fg">In triage: filed by {agentLabel(issue.created_by)} and not accepted yet.</span><span className="flex-1" />
+                {issue.suggestion ? <Button size="xs" variant="secondary" onClick={() => work.applySuggestion(issue.key).then(reload).catch((e) => toast.error(String(e.message)))} data-as-suggested>As suggested</Button> : null}
                 <Button size="xs" variant="primary" onClick={() => work.triage(issue.key, { action: "accept" }).then(reload)}>Accept</Button>
                 <Button size="xs" variant="secondary" onClick={() => askText({ title: `Decline ${issue.key}`, label: "Why not?", optional: true, action: "Decline" }).then((r) => { if (r !== null) work.triage(issue.key, { action: "decline", reason: r }).then(reload); })}>Decline</Button>
+                {issue.suggestion ? <SuggestionLine s={issue.suggestion} full className="basis-full" /> : null}
               </div>
             ) : null}
             {pendingApproval ? (
@@ -224,6 +227,13 @@ export function IssueView({ issueKey, compact, onClose }: { issueKey: string; co
                 {issue.description ? <button type="button" className="mt-1 text-[11.5px] text-dim hover:text-fg" onClick={() => setEditing(true)}>edit</button> : null}
               </div>
             )}
+
+            {issue.recap && issue.status === "done" ? (
+              <div className="mt-5 rounded-md border border-border bg-surface-2/60 px-3 py-2" data-issue-recap>
+                <div className="mb-1 text-[12px] font-medium text-fg">What it came to</div>
+                <div className="whitespace-pre-wrap break-words text-[12.5px] leading-[19px] text-muted">{issue.recap}</div>
+              </div>
+            ) : null}
 
             {compact ? <div className="mt-5 rounded-md border border-border p-2">{props}</div> : null}
 

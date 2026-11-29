@@ -4,7 +4,11 @@ license = "MIT"
 scoped = true
 notice = "Written for Hiveswarm. Runs only against the targets a project declares (loopback and private addresses), only in a session where you approve every action."
 
+[budget]
+turns = 40
+
 [specialists.mapper]
+summary = "Maps what your running system exposes. Changes nothing."
 title = "Surface mapper"
 roles = ["security"]
 skills = ["rules-of-engagement"]
@@ -12,6 +16,7 @@ harness = "claude_code"
 model = "sonnet"
 
 [specialists.operator]
+summary = "Runs established scanners against your declared targets, in their non-intrusive settings."
 title = "Scanner operator"
 roles = ["security", "testing"]
 skills = ["rules-of-engagement"]
@@ -19,6 +24,7 @@ harness = "claude_code"
 model = "sonnet"
 
 [specialists.verifier]
+summary = "Keeps only the findings it can reproduce with evidence."
 title = "Finding verifier"
 roles = ["security", "review"]
 skills = ["rules-of-engagement"]
@@ -26,6 +32,7 @@ harness = "claude_code"
 model = "opus"
 
 [specialists.reporter]
+summary = "Files verified findings as issues, with evidence and a fix."
 title = "Finding reporter"
 roles = ["security", "docs"]
 skills = ["rules-of-engagement"]
@@ -33,6 +40,7 @@ harness = "claude_code"
 model = "sonnet"
 
 [specialists.retester]
+summary = "Repeats the original check after a fix and says whether the finding is gone."
 title = "Retester"
 roles = ["security", "testing"]
 skills = ["rules-of-engagement"]

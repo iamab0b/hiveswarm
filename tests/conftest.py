@@ -46,6 +46,7 @@ class Stack:
         self.port = free_port()
         self.decide_port = free_port()
         self.hook_port = free_port()
+        self.registry_port = free_port()  # where test_registry.py serves a stand-in for the ACP registry
         self.token = "test-token"
         self.claude_cfg = home / "claude-cfg"
         self.claude_cfg.mkdir()
@@ -117,6 +118,7 @@ timeout = 300
             "PYTHONPATH": str(ROOT / "src"),
             "FAKE_STEP": "0.2",
             "PYTHONUNBUFFERED": "1",
+            "HIVESWARM_ACP_REGISTRY": f"http://127.0.0.1:{self.registry_port}/registry.json",
         }
         for k in ("HIVEMIND_URL", "HIVEMIND_TOKEN", "HIVEMIND_CONFIG"):
             self.env.pop(k, None)

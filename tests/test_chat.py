@@ -4,7 +4,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import socket
 import sys
 import tempfile
 import time
@@ -13,8 +12,9 @@ from pathlib import Path
 import httpx
 
 from conftest import make_repo, needs_tmux
+from hiveswarm import machine
 
-HOST = socket.gethostname()
+HOST = machine.name()
 
 
 def _mcp_env(stack, role: str | None, chat: str | None = None) -> dict[str, str]:

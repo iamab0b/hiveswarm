@@ -6,7 +6,6 @@ import logging
 import os
 import re
 import shutil
-import socket
 import subprocess
 import sys
 import threading
@@ -17,7 +16,7 @@ from typing import Any
 
 import httpx
 
-from .. import netlog
+from .. import machine, netlog
 from . import adapters
 from . import harness as harnesses
 from .session_host import SessionHost, hook_settings, kill_window, window_alive
@@ -53,7 +52,7 @@ def agent_profile(agent_id: str, acfg: dict[str, Any], session_host: bool) -> di
         log.warning("skipping %s: unknown adapter %r (available: %s)", agent_id, adapter_name, ", ".join(sorted(adapters.ADAPTERS)))
         return None
     binary = acfg.get("binary") or adapters.BINARIES.get(adapter_name, agent_id)
-    if not shutil.which(binary):
+    if not adapters.which(binary):
         log.warning("skipping %s: %s not on PATH", agent_id, binary)
         return None
     caps = list(adapters.CAPABILITIES.get(adapter_name, []))
@@ -130,7 +129,7 @@ def implicit_agents(cfg: dict[str, Any], host: str, session_host: bool) -> dict[
         # or an ACP agent declared under [harnesses.*]. Which of them runs is the hub's setting, sent with each chat.
         served = {str(a.get("adapter", n)) for n, a in agents.items() if isinstance(a, dict) and a.get("enabled", True) is not False}
         for name in sorted(adapters.ADAPTERS, key=lambda n: (n != "codex", n)):
-            if chat_capable(name) and (not agents or name in served or enabled is True) and shutil.which(adapters.BINARIES.get(name, name)):
+            if chat_capable(name) and (not agents or name in served or enabled is True) and adapters.which(adapters.BINARIES.get(name, name)):
                 provider = name
                 break
     if provider:
@@ -141,7 +140,7 @@ def implicit_agents(cfg: dict[str, Any], host: str, session_host: bool) -> dict[
 
 def agent_cfg(cfg: dict[str, Any], agent_id: str) -> dict[str, Any]:
     acfg = (cfg.get("agents") or {}).get(agent_id)
-    if acfg is None and agent_id == chat_agent_id(socket.gethostname()):
+    if acfg is None and agent_id == chat_agent_id(machine.name()):
         return chat_acfg(cfg)
     return acfg or {}
 
@@ -355,6 +354,7 @@ def _session_of(task: dict[str, Any]) -> dict[str, Any]:
 def run_session_task(client: Client, cfg: dict[str, Any], agent_id: str, claim: dict[str, Any]) -> None:
     task = claim["task"]
     task["ruleset"] = claim.get("ruleset")
+    task["budget"] = claim.get("budget")
     aid = claim["attempt_id"]
     sess = _session_of(task)
     root = Path(os.path.expanduser(cfg.get("root", "~/.hiveswarm"))).resolve()
@@ -386,8 +386,8 @@ def run_session_task(client: Client, cfg: dict[str, Any], agent_id: str, claim: 
             else:
                 acfg = chat_acfg(cfg, sess.get("definition") or {"model": sess.get("model"), "effort": sess.get("effort")})
                 binary = acfg.get("binary") or adapters.BINARIES.get(acfg["adapter"], acfg["adapter"])
-                if acfg["adapter"] not in adapters.ADAPTERS or not chat_capable(acfg["adapter"]) or not shutil.which(str(binary)):
-                    raise RuntimeError(f"the chat agent is set to run on {acfg['adapter']}, which this machine ({socket.gethostname()}) "
+                if acfg["adapter"] not in adapters.ADAPTERS or not chat_capable(acfg["adapter"]) or not adapters.which(binary):
+                    raise RuntimeError(f"the chat agent is set to run on {acfg['adapter']}, which this machine ({machine.name()}) "
                                        f"does not have ({binary} is not on PATH or the harness is not declared); "
                                        "change it under Control → Profiles → Chat agent")
             log.info("chat %s: starting on %s", task["id"], agent_id)
@@ -499,7 +499,7 @@ def _end_session(client: Client, task: dict[str, Any], aid: str, agent_id: str, 
             branch, stat = _commit_and_push(mirror, wt, task["id"])
         ship.emit("status", f"handing off; saved {branch}" if branch else "handing off; no changes to save")
         ship.close()
-        client.post(f"/sessions/{task['id']}/event", {"kind": "handed_off", "branch": branch, "host": socket.gethostname()})
+        client.post(f"/sessions/{task['id']}/event", {"kind": "handed_off", "branch": branch, "host": machine.name()})
         if win:
             kill_window(win)
         return
@@ -541,6 +541,7 @@ def run_one(client: Client, cfg: dict[str, Any], agent_id: str, claim: dict[str,
         return
     aid = claim["attempt_id"]
     task["ruleset"] = claim.get("ruleset")
+    task["budget"] = claim.get("budget")  # as the hub worked it out for this run (budgets.py), not the raw column
     handoff = claim.get("handoff", "")
     try:
         from .. import directives as _directives
@@ -573,7 +574,7 @@ def run_one(client: Client, cfg: dict[str, Any], agent_id: str, claim: dict[str,
             mirror = _ensure_mirror(root, task["project"], remote)
             wt = _worktree(root, mirror, task["id"], task["base_ref"])
         log.info("task %s: %s started in %s", task["id"], agent_id, wt)
-        ship.emit("status", f"started on {socket.gethostname()} in {str(wt).replace(str(Path.home()), '~', 1)}")
+        ship.emit("status", f"started on {machine.name()} in {str(wt).replace(str(Path.home()), '~', 1)}")
         watch_stop = threading.Event()
         threading.Thread(target=adapters.watch_changes, args=(str(wt), ship.emit, watch_stop), daemon=True).start()
         try:
@@ -589,6 +590,14 @@ def run_one(client: Client, cfg: dict[str, Any], agent_id: str, claim: dict[str,
         if res.get("outcome") == "cancelled" or cancel.is_set():
             log.info("task %s: %s cancelled; discarding", task["id"], agent_id)
             ship.emit("status", "stopped (cancelled)")
+            return
+        if res.get("outcome") == "budget":
+            why = ((res.get("log") or "").strip().splitlines() or ["reached its budget"])[0]
+            log.info("task %s: %s stopped at its budget after %.0fs: %s", task["id"], agent_id, secs, why)
+            ship.emit("status", f"stopped after {secs:.0f}s: {why}")
+            ship.close()
+            client.post("/complete", {"task_id": task["id"], "attempt_id": aid, "outcome": "budget", "log": res.get("log"),
+                                      "tokens_in": res.get("tokens_in"), "tokens_out": res.get("tokens_out")})
             return
         if not res.get("ok"):
             log.warning("task %s: %s reported %s after %.0fs", task["id"], agent_id, res.get("outcome"), secs)
@@ -903,7 +912,7 @@ def main() -> None:
     for name, err in bad.items():
         log.warning("harness %s is not valid: %s", name, err)
     client = Client(cfg["daemon_url"], cfg.get("token") or os.environ.get("HIVESWARM_TOKEN"))
-    host = socket.gethostname()
+    host = machine.name()
     poll = int(cfg.get("poll_seconds", 10))
 
     root = Path(os.path.expanduser(cfg.get("root", "~/.hiveswarm"))).resolve()

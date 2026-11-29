@@ -31,7 +31,7 @@ When an attempt finishes, the daemon stores one line:
 - on failure: `Failed on <project>: "<spec>" by <agent> (<type>): <the verifier's last lines>`
 - on success: `Done on <project>: "<spec>" by <agent> (<type>; <lines> lines changed, <seconds>s); acceptance: <command>`
 
-Interactive sessions that succeed are not stored (that is your own work); a session that fails is. The task log shows `remembered: …` when something was kept. Deferred items have their own ledger ([craft.md](craft.md)) and are not duplicated here.
+Every issue that is finished leaves a recap (who did it, what changed, how it was checked), written by the tracker without a model ([work.md](work.md#what-a-finished-issue-leaves-behind)); it is stored for the issue's project and tagged with the issue's key and labels. Interactive sessions that succeed are not stored (that is your own work); a session that fails is. The task log shows `remembered: …` when something was kept. Deferred items have their own ledger ([craft.md](craft.md)) and are not duplicated here.
 
 ## Where it shows up
 

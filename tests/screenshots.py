@@ -11,6 +11,7 @@ and the Control tab holds the rest.
 """
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -81,6 +82,67 @@ def ask(stack: Stack, pg, tid: str, text: str) -> None:
     stack.wait_for(lambda: f"You said: {text}" in screen(stack, tid), 60, "the chat agent's answer")
 
 
+def serve_registry(root: Path, port: int):
+    """A stand-in for the ACP registry on localhost: three entries with the names, versions and licenses the public
+    registry listed for them when this was written, and an archive of the suite's fake agent as the binary."""
+    import functools
+    import hashlib
+    import http.server
+    import io
+    import tarfile
+    import threading
+
+    from hiveswarm import registry
+    root.mkdir(parents=True, exist_ok=True)
+    data = (Path(__file__).resolve().parent / "fakes" / "acp-agent").read_bytes()
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as t:
+        info = tarfile.TarInfo("goose")
+        info.size, info.mode = len(data), 0o755
+        t.addfile(info, io.BytesIO(data))
+    (root / "goose.tar.gz").write_bytes(buf.getvalue())
+    here = (registry.platform_keys() or ["linux-x86_64"])[0]
+    agents = [
+        {"id": "goose", "name": "goose", "version": "1.61.1", "license": "Apache-2.0", "authors": ["Block"],
+         "description": "A local, extensible, open source AI agent that automates engineering tasks",
+         "distribution": {"binary": {here: {"archive": f"http://127.0.0.1:{port}/goose.tar.gz", "cmd": "./goose", "args": ["acp"],
+                                            "sha256": hashlib.sha256(buf.getvalue()).hexdigest()}}}},
+        {"id": "gemini", "name": "Gemini CLI", "version": "0.71.1", "license": "Apache-2.0", "authors": ["Google"],
+         "description": "Google's official CLI for Gemini", "distribution": {"npx": {"package": "@google/gemini-cli@0.71.1", "args": ["--acp"]}}},
+        {"id": "fast-agent", "name": "fast-agent", "version": "0.10.66", "license": "Apache 2.0", "authors": ["enquiries@fast-agent.ai"],
+         "description": "Code and build agents with comprehensive multi-provider support",
+         "distribution": {"uvx": {"package": "fast-agent-acp==0.10.66", "args": ["-x"]}}},
+    ]
+    (root / "registry.json").write_text(json.dumps({"version": "1.0.0", "agents": agents, "extensions": []}))
+
+    class Quiet(http.server.SimpleHTTPRequestHandler):
+        def log_message(self, *a) -> None:
+            pass
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", port), functools.partial(Quiet, directory=str(root)))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def backdate(home: Path, goal_id: str) -> None:
+    """Spread a goal's history over the last twelve days, so its progress graph has something to draw. The hub
+    stamps events with the time they happened; a screenshot cannot wait twelve days."""
+    import sqlite3
+    c = sqlite3.connect(next(home.rglob("*.db")))
+    now, day = int(time.time()), 86400
+    c.execute("UPDATE goals SET created_at = ? WHERE id = ?", (now - 12 * day, goal_id))
+    rows = c.execute("SELECT id FROM issues WHERE goal_id = ? ORDER BY number", (goal_id,)).fetchall()
+    for n, (iid,) in enumerate(rows):
+        created = now - (12 - min(n, 7)) * day + n * 3000
+        c.execute("UPDATE issues SET created_at = ? WHERE id = ?", (created, iid))
+        c.execute("UPDATE issue_events SET ts = ? WHERE issue_id = ? AND kind IN ('created', 'goal')", (created, iid))
+        for eid, raw in c.execute("SELECT id, data FROM issue_events WHERE issue_id = ? AND kind = 'status' ORDER BY ts, rowid", (iid,)).fetchall():
+            to = json.loads(raw or "{}").get("to")
+            ago = {"in_progress": 9 - n, "in_review": 5 - n * 0.5, "done": 6 - n, "canceled": 3}.get(to, 1)
+            c.execute("UPDATE issue_events SET ts = ? WHERE id = ?", (max(int(now - max(ago, 0.2) * day), created + 600), eid))
+    c.commit()
+    c.close()
+
+
 def main() -> int:
     from playwright.sync_api import sync_playwright
 
@@ -93,6 +155,7 @@ def main() -> int:
     wt = home / "worker.toml"
     wt.write_text(wt.read_text().replace("concurrency = 2", "concurrency = 8").replace("concurrency = 1", "concurrency = 3"))
     stack.start()
+    shelf = serve_registry(home / "registry", stack.registry_port)
     ui_port = free_port()
     ui_log = open(home / "ui.log", "ab")
     ui = subprocess.Popen([sys.executable, "-c", f"from hiveswarm.ui_server import main; main(port={ui_port}, open_browser=False)"],
@@ -123,21 +186,22 @@ def main() -> int:
                                  "lead": {"adapter": "claude_code", "model": "opus", "effort": "max"},
                                  "coders": [{"adapter": "claude_code", "model": "opus", "effort": "medium", "count": 2},
                                             {"adapter": "codex", "model": "gpt-5.5", "effort": "high", "count": 1}]})
-        stack.post("/settings", {"default_profile": "deep", "chat_model": "sonnet"})
+        stack.post("/settings", {"default_profile": "deep", "chat_model": "sonnet", "budget": {"turns": 60, "tokens": 4_000_000}})
 
         # ── connections and the catalog: an endpoint, a declared harness, one pack turned on ──
         stack.post("/endpoints", {"name": "openrouter", "format": "openai", "base_url": "https://openrouter.ai/api/v1", "key_env": "OPENROUTER_API_KEY",
                                   "models": {"qwen/qwen3-coder": 262144, "moonshotai/kimi-k2": 131072}, "note": "open models for the cheap lanes"})
         stack.post("/endpoints", {"name": "spark", "format": "openai", "base_url": "http://spark:8080/v1", "models": {"coder": 131072}, "note": "the local model box"})
-        stack.post("/harnesses", {"name": "goose", "kind": "acp", "command": ["goose", "acp"], "note": "an Agent Client Protocol agent"})
         stack.post("/harnesses", {"name": "aider", "kind": "cli", "headless": ["aider", "--yes-always", "--no-auto-commits", "--model", "{model}", "--message", "{prompt}"],
                                   "interactive": ["aider", "--no-auto-commits", "--model", "{model}"]})
-        stack.post("/catalog/packs/core", {"enabled": True})
+        stack.post("/catalog/packs/core", {"enabled": True, "specialists": ["planner", "architect", "code-reviewer", "tdd-guide", "e2e-runner",
+                                                                           "refactor-cleaner", "performance-optimizer", "doc-updater"]})
 
         # ── the tracker: what the lead planned, what agents filed, a run that waits for review ──
         goal = stack.post("/goals", {"project": "demo", "name": "Arithmetic v1", "summary": "divide, power and modulo, with tests and docs",
                                      "description": "## What\nThe four missing operations, each with a test.\n\n## Out of scope\n- a CLI\n- complex numbers",
-                                     "milestones": ["Design", "Build", "Docs"], "target_date": "2027-01-31", "actor": "lead"})
+                                     "milestones": ["Design", "Build", "Docs"], "actor": "lead",
+                                     "target_date": time.strftime("%Y-%m-%d", time.gmtime(time.time() + 9 * 86400))})
         stack.post("/waves", {"project": "demo", "days": 7})
         stack.post("/waves", {"project": "demo", "days": 7, "name": "Hardening"})
 
@@ -150,9 +214,21 @@ def main() -> int:
         issue(title="Reject non-numeric input", status="backlog", priority="low", labels=["bug"], parent=first["key"])
         issue(title="README section for divide()", status="backlog", labels=["docs"], goal=goal["id"], specialist="core/doc-updater")
         issue(title="Publish to the package index", status="backlog", actor="you")
-        stack.post("/issues", {"project": "demo", "title": "add() silently accepts strings", "actor": "claude_code", "source": "agent", "labels": ["bug"],
-                               "description": "Found while adding type hints: `add('1', '2')` returns `'12'`."})
+        # the goal's earlier work, so its graph has a history: finished, in progress, and one piece cut from scope
+        for title, status in (("power() with a test", "done"), ("modulo() with a test", "done"), ("Type hints for the module", "done"),
+                              ("A changelog entry", "in_progress"), ("Benchmark the four operations", "in_progress"), ("Complex numbers", "canceled")):
+            made = issue(title=title, status="todo", goal=goal["id"], labels=["feature"])
+            if status != "canceled":
+                stack.http.patch(f"/issues/{made['key']}", json={"status": "in_progress", "actor": "lead"})
+            if status != "in_progress":
+                stack.http.patch(f"/issues/{made['key']}", json={"status": status, "actor": "lead"})
+        strings = stack.post("/issues", {"project": "demo", "title": "add() silently accepts strings", "actor": "claude_code", "source": "agent", "labels": ["bug"],
+                                         "description": "Found while adding type hints: `add('1', '2')` returns `'12'`."})
         stack.post("/issues", {"project": "demo", "title": "The test file has no failing case for subtract()", "actor": "codex", "source": "agent"})
+        stack.post("/issues", {"project": "demo", "title": "Reject input that is not a number", "actor": "codex", "source": "agent",
+                               "description": "add('1', '2') should raise instead of joining the strings."})
+        stack.post(f"/issues/{strings['key']}/suggest", {"action": "accept", "priority": "high", "labels": ["bug"], "actor": "lead",
+                                                         "note": "Callers pass form input straight in, so this is live."})
         stack.post(f"/issues/{first['key']}/comment", {"body": "Raise, do not return `None`: callers check with `try`.", "actor": "lead"})
         stack.post("/pages", {"project": "demo", "title": "Design: arithmetic", "goal": goal["id"], "actor": "lead",
                               "body": "# Design\n\n## Approach\nPure functions in one module.\n\n```python\ndef divide(a: float, b: float) -> float: ...\n```"})
@@ -162,6 +238,7 @@ def main() -> int:
         stack.post("/views", {"name": "Bugs", "project": "demo", "filters": {"label": "bug"}, "starred": True})
         review = stack.post(f"/issues/{first['key']}/start", {"agent": "claude_code"})["run"]
         stack.wait_for(lambda: stack.state(review) == "done", 120, "the run that waits for review")
+        backdate(home, goal["id"])
 
         with sync_playwright() as play:
             browser, pg = open_window(play, os.environ.get("HIVESWARM_E2E_CHROMIUM"))
@@ -275,8 +352,13 @@ def main() -> int:
             pg.locator(f"[data-review='{review}']").click()
             pg.locator("[data-diff]").wait_for(timeout=15000)
             shot("18-work-reviews.png", 1200)
+            pg.locator("[data-diff-mode=split]").click()
+            pg.locator("[data-diff-view=split]").first.wait_for(timeout=5000)
+            shot("26-split-diff.png", 800)
+            pg.locator("[data-diff-mode=unified]").click()
             pg.goto(base + f"/work/goals/{goal['id']}", wait_until="load")
             pg.locator("[data-goal]").wait_for(timeout=15000)
+            pg.locator("[data-goal-graph] svg").wait_for(timeout=15000)
             shot("19-work-goal.png", 1200)
             pg.goto(base + "/work/my", wait_until="load")
             pg.locator("[data-focus-group]").first.wait_for(timeout=15000)
@@ -297,14 +379,45 @@ def main() -> int:
             shot("08-control-agents.png", 1200)
             pg.evaluate("document.getElementById('activity').scrollIntoView({block: 'start'})")
             shot("09-control-activity.png", 2500)
-            for section, name in (("connections", "22-connections.png"), ("catalog", "23-catalog.png")):
-                pg.evaluate("id => { document.getElementById(id).scrollIntoView({block: 'start'}); document.querySelector('[data-control]').scrollBy(0, -20); }", section)
-                shot(name, 1500)
+            scroll_to = "id => { document.getElementById(id).scrollIntoView({block: 'start'}); document.querySelector('[data-control]').scrollBy(0, -20); }"
+            # an agent from the ACP registry: listed, installed with one click, declared as a harness
+            pg.evaluate(scroll_to, "connections")
+            pg.locator("[data-open-registry]").click()
+            reg = pg.locator("[data-registry-dialog]")
+            reg.locator("[data-registry-agent=goose] [data-registry-install]").click()
+            reg.locator("[data-registry-agent=goose][data-installed=true]").wait_for(timeout=30000)
+            shot("28-registry.png", 1200)
+            reg.locator("button", has_text="Done").click()
+            pg.locator("[data-sonner-toast]").first.wait_for(state="detached", timeout=20000)  # its note has said its piece
+            pg.locator("[data-harness=goose]").wait_for(timeout=10000)
+            shot("22-connections.png", 1500)
+            # the catalog with a pack open, and choosing which of its specialists are on
+            pg.evaluate(scroll_to, "catalog")
+            pg.locator("[data-pack=core] button[aria-label=specialists]").click()
+            pg.locator("[data-pack-list=core]").wait_for(timeout=5000)
+            shot("23-catalog.png", 1200)
+            pg.locator("[data-pack-choose=core]").click()
+            pg.locator("[data-choose-specialists=core]").wait_for(timeout=5000)
+            shot("24-catalog-choose.png", 800)
+            pg.keyboard.press("Escape")
+            pg.locator("[data-pack=core] button[aria-label=specialists]").click()
             pg.evaluate("document.querySelector('[data-control]').scrollTo(0, 0)")
             pg.locator("[data-project-settings=demo]").click()
             pg.locator("[data-project-dialog=demo] [data-plan] button").click()
             shot("10-project-settings.png", 1500)
             pg.keyboard.press("Escape")
+
+            # ── a session at its budget: it waits for you, and the panel on its tile is where you give it more ──
+            spent = stack.post("/sessions", {"project": "orbit", "spec": "Tighten the error messages of the period calculation\n\n[straight]",
+                                             "permission_mode": "auto", "origin": "lead", "budget": {"turns": 1}})["id"]
+            live.append(spent)
+            stack.wait_for(lambda: attention(stack, spent) == "budget", 90, "the session to reach its budget")
+            pg.goto(base + "/p/orbit", wait_until="load")
+            chat_terminal(pg, "orbit")
+            pg.locator(f"[data-tile='{spent}'] [data-attention=budget]").wait_for(timeout=20000)
+            shot("27-budget.png", 2500)
+            stack.post(f"/tasks/{spent}/cancel")
+            pg.wait_for_timeout(1500)
 
             pg.evaluate("localStorage.setItem('hm.theme','light')")
             pg.goto(base + "/p/orbit", wait_until="load")
@@ -328,6 +441,7 @@ def main() -> int:
         raise
     finally:
         ui.terminate()
+        shelf.shutdown()
         stack.stop()
         if os.environ.get("KEEP"):
             print("kept", home)

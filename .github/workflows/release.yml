@@ -82,7 +82,7 @@ jobs:
           {
             echo "**Hiveswarm Desktop**: download the installer for your machine and open it. It installs the engine on first run (into WSL2 on Windows)."
             echo "- Windows: \`Hiveswarm-Setup-<version>-win-x64.exe\` (installer) or \`Hiveswarm-<version>-win-x64-portable.exe\`"
-            echo "- macOS: \`Hiveswarm-<version>-mac-arm64.dmg\` (Apple silicon) or \`-mac-x64.dmg\` (Intel); unsigned, so right-click → Open the first time"
+            echo "- macOS: \`Hiveswarm-<version>-mac-arm64.dmg\` (Apple silicon) or \`-mac-x64.dmg\` (Intel); not notarized, so macOS asks once: System Settings → Privacy & Security → Open Anyway (docs/desktop.md has the steps)"
             echo "- Linux: \`.AppImage\` or \`.deb\`"
             echo
             echo "**Engine only** (a hub, a server, or the CLI without the desktop app): \`pip install hiveswarm-<version>-py3-none-any.whl\`."

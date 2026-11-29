@@ -121,6 +121,15 @@ probation = true            # keep slow or failing agents on easy tasks until th
 # The catalog of specialists (docs/catalog.md). Nothing is on unless listed here; the Control tab writes this.
 # [catalog]
 # packs = ["core"]
+# [catalog.only]              # optional: the specialists of a pack that are on, when not all of them are
+# core = ["planner", "code-reviewer"]
+
+# A budget for every run (docs/budgets.md): at it a run stops and asks you. Nothing has one unless you set it.
+# A project ([projects.<name>.budget]), a coder's definition (max_turns, max_tokens) and a single run can set a
+# closer one.
+# [budget]
+# turns = 60
+# tokens = 4_000_000          # everything the model reads and writes, cached input included
 
 # A profile: which model leads a project and which coders take its tasks, with lanes per coder (docs/profiles.md).
 # The Control tab writes these; one can be the default for projects the chat agent starts.
@@ -159,3 +168,7 @@ acceptance_templates = ["python3 -m pytest -q", "python3 -m pytest -q -x"]
 # What the security-testing pack may touch in this project: localhost, loopback and private addresses only.
 # [projects.example.security]
 # targets = ["127.0.0.1:8000"]
+# [projects.example.budget]    # this project's own budget per run (docs/budgets.md)
+# turns = 40
+# [projects.example.triage]    # the first pass over triage: suggest (default), decide, or off (docs/work.md)
+# first_pass = "suggest"

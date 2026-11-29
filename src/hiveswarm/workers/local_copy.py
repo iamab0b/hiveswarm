@@ -13,12 +13,13 @@ import json
 import logging
 import os
 import shutil
-import socket
 import subprocess
 import threading
 import time
 from pathlib import Path
 from typing import Any
+
+from .. import machine
 
 log = logging.getLogger("hiveswarm.local")
 
@@ -63,7 +64,7 @@ class LocalCopies:
     def __init__(self, client: Any, cfg: dict[str, Any], host: str | None = None):
         self.client = client
         self.cfg = cfg
-        self.host = host or socket.gethostname()
+        self.host = host or machine.name()
         raw = cfg.get("local_projects", DEFAULT_ROOT)
         self.enabled = bool(raw)
         self.root = Path(os.path.expanduser(raw or DEFAULT_ROOT)).resolve()

@@ -8,21 +8,10 @@ import { useStore } from "@/lib/store";
 import { agentLabel, cn, firstLine } from "@/lib/utils";
 import { ago, useWork, work } from "@/lib/work";
 import { AgentDot, EmptyState } from "../bits";
+import { DiffFiles, DiffModeToggle } from "../Diff";
 import { Button } from "../ui/button";
 import { Textarea } from "../ui/fields";
 import { IssueKey, PriorityIcon, typingNow } from "./bits";
-
-/** A diff with its additions and removals tinted. */
-export function Diff({ text }: { text: string }) {
-  const lines = useMemo(() => text.split("\n").slice(0, 4000), [text]);
-  return (
-    <pre className="mono overflow-x-auto text-[12px] leading-[18px]" data-diff>
-      {lines.map((l, i) => (
-        <div key={i} className={cn("px-3", l.startsWith("+++") || l.startsWith("---") || l.startsWith("diff ") ? "bg-surface-2 text-fg" : l.startsWith("@@") ? "text-dim" : l.startsWith("+") ? "bg-success/10 text-fg" : l.startsWith("-") ? "bg-danger/10 text-fg" : "text-muted")}>{l || " "}</div>
-      ))}
-    </pre>
-  );
-}
 
 /**
  * Work that passed its check and waits for your yes: the diff, what the verifier said, and two answers. Merging
@@ -116,7 +105,10 @@ export function ReviewsPage() {
                 </div>
               </div>
               {diff && diff.id === sel.id ? (diff.error ? <div className="px-4 py-3 text-[12.5px] text-danger">{diff.error}</div> : (
-                <div className="py-2">{diff.stat ? <pre className="mono border-b border-border px-4 pb-2 text-[11.5px] leading-[18px] text-muted">{diff.stat}</pre> : null}<Diff text={diff.diff || ""} /></div>
+                <div className="py-2">
+                  <div className="flex items-start gap-3 border-b border-border px-4 pb-2">{diff.stat ? <pre className="mono min-w-0 flex-1 whitespace-pre-wrap break-all text-[11.5px] leading-[18px] text-muted">{diff.stat}</pre> : <span className="flex-1" />}<DiffModeToggle /></div>
+                  <DiffFiles text={diff.diff || ""} className="px-4 pt-3" />
+                </div>
               )) : <div className="px-4 py-3 text-[12px] text-dim">loading the diff</div>}
             </div>
           </>

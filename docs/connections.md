@@ -108,9 +108,39 @@ command = ["gemini", "--experimental-acp"]
 - gets the `hiveswarm` MCP server passed in `session/new`, so it can lead a project or be the chat agent;
 - takes the definition's `model`, `effort` and permission mode through the agent's own session config options when it offers them, and resumes a conversation with `session/load` when it supports that.
 
-Hiveswarm runs a harness; it does not install one. Install the agent yourself on the machine whose worker should run it; until its binary is on that machine's `PATH` the Connections section shows it as *not installed here* and its lanes do not start.
+An agent has to be on the machine whose worker should run it. Install it yourself, or take it from the registry (next section); until its command is found on that machine the Connections section shows the harness as *not installed here* and its lanes do not start. A command that starts with `~/` is looked up under the home directory of the machine that runs it.
 
 `GET/POST /harnesses`, `DELETE /harnesses/<name>` are the API. A harness a profile or the chat agent uses cannot be deleted; one whose table does not validate is listed with the reason and cannot be chosen.
+
+### Agents from the ACP registry
+
+The [Agent Client Protocol registry](https://agentclientprotocol.com) is a public list of agents that speak ACP. *From the registry*, next to *new harness*, lists them for the machine the app runs on, and **Install** does three things: puts the agent on that machine, declares it on the hub as a harness, and brings that machine's `worker.toml` in step, so the harness can be chosen in a profile at once.
+
+![Agents from the ACP registry: one installed, two more to install](screenshots/28-registry.png)
+
+(The picture was taken against a stand-in on localhost that serves three of the registry's entries; the real list is longer.)
+
+How an agent is installed depends on how the registry distributes it:
+
+| the registry gives | what Hiveswarm does | the harness's command |
+|---|---|---|
+| a binary for this platform | downloads it over https, checks it against the registry's sha256, unpacks it (a `.tar.gz`, `.tar.bz2`, `.tar.xz` or `.zip`; a download that is the executable itself is stored as it is) under `~/.hiveswarm/acp/<id>/<version>/` and points `~/.hiveswarm/acp/<id>/current` at it. Nothing in it is run at install time | `~/.hiveswarm/acp/<id>/current/<cmd> …` |
+| an npm package | nothing to download: `npx` fetches it the first time the agent starts. Needs Node.js on the machine | `npx -y <package> …` |
+| a Python package | the same with `uvx`. Needs uv | `uvx <package> …` |
+
+A binary is preferred when there is one for the machine (`linux-x86_64`, `linux-aarch64`, `darwin-aarch64`, `darwin-x86_64`); an agent with none and no package is listed as *not for this machine*. An agent whose id is also a built-in harness is declared with `_acp` added (`gemini` becomes `gemini_acp`), because the built-in one drives that CLI another way.
+
+What you should know before you click:
+
+- **Hiveswarm does not review what the registry lists.** It downloads what the entry names. The row shows the agent's license and who publishes it; a license that is not an open one is marked.
+- **A download is only as checked as the registry lets it be.** With a sha256 in the entry, a download that does not match is deleted and nothing is installed. An entry without one says *no checksum* and asks for a second yes (`--allow-unverified` from the shell).
+- **Only https**, and an archive may not write outside its own folder: absolute names, `..` and links that point out are refused.
+- **It installs where you ask.** The app installs on the machine it runs on. The harness on the hub is one declaration for every machine, so on a second machine install the same agent there too (`hm registry install <id>`); its command is the same path under that machine's home.
+- **It does not sign the agent in.** Each agent has its own way, usually running it once in a shell (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd> opens one).
+
+From a shell: `hm registry` lists everything, `hm registry goose` searches, `hm registry install goose` installs and declares (`--how npx` picks another of the agent's distributions, `--name` another harness name), `hm registry remove goose` takes it off the machine and leaves the harness on the hub for you to remove under Connections. An update is the same *Install* again: one version is kept, and the harness's command does not change.
+
+The list is read at most once an hour and kept in `~/.hiveswarm/cache/`; when the registry cannot be reached the last copy is shown and says so. `acp_registry = "https://…"` in `worker.toml` (or `HIVESWARM_ACP_REGISTRY`) points at another registry of the same format, a company's own for example. `GET /api/local/registry`, `POST /api/local/registry/install` and `DELETE /api/local/registry/<id>` are the app server's routes.
 
 ## Agent definitions
 
@@ -139,6 +169,7 @@ RUST_LOG = "warn"
 | `context` | the model's context length in tokens. Taken from the endpoint's model list when it has one and this is unset |
 | `permission_mode` | the default for its sessions in a terminal: `auto` (the hub's risk gate decides what asks you), `ask` (every action asks you), `acceptEdits`, `bypass`. A mode asked for with one session wins |
 | `timeout` | seconds per headless attempt |
+| `max_turns`, `max_tokens` | a coder's [budget](budgets.md) per run: at it the run stops and asks you. A lead and the chat agent have none |
 | `flags` | extra command-line arguments, appended |
 | `env` | extra environment variables for the process |
 | `mcp_servers` | extra MCP servers (`command`, `args`, `env`) for harnesses that take them: Claude Code, Codex in a terminal, and ACP agents |
@@ -160,3 +191,5 @@ An agent whose definition states a context length is not given a task that canno
 ## What is tested
 
 The suite exercises endpoints, a declared command-line harness and an ACP agent (headless, in a terminal, as the lead and as the chat agent) against stand-ins that speak the same protocols, the way it does for Claude Code and Codex. No third-party harness or hosted endpoint is part of the suite, so the first run with a real one is yours: try it on a small task and read the task's log.
+
+Installing from the registry is tested the same way: against a registry served on localhost whose agent is the suite's stand-in, through every archive format, a wrong checksum, a missing one and an archive that tries to leave its folder. The public registry was read when this was written (2026-11-29: 46 agents; binaries as `.tar.gz`, `.zip`, `.tar.bz2` and bare executables; 37 platform builds of 7 agents with no checksum; 18 agents under a license that is not an open one), and the code handles each of those shapes. No agent from it is downloaded by the suite, so the first real install is yours.

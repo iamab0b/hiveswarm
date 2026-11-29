@@ -4,7 +4,7 @@ A **profile** names the models a project's swarm runs on: which one **leads** an
 
 The [chat agent](chat.md) is not part of a profile. It exists before any project does, so its harness and model are one setting for the whole app (`[chat]` in `config.toml`, next to the profiles on the Control tab). A `chat` table left in a profile by 0.3 is read without complaint and ignored.
 
-The lead, each coder and the chat agent are written the same way: an **agent definition**, which is a harness with a model and an effort and, when you need them, an API endpoint, a context length, a permission mode, a timeout, flags, environment variables and extra MCP servers. [connections.md](connections.md) describes harnesses, endpoints and those fields; this page is about profiles.
+The lead, each coder and the chat agent are written the same way: an **agent definition**, which is a harness with a model and an effort and, when you need them, an API endpoint, a context length, a permission mode, a timeout, a [budget](budgets.md) per run (coders only), flags, environment variables and extra MCP servers. [connections.md](connections.md) describes harnesses, endpoints and those fields; this page is about profiles.
 
 ## A profile
 
@@ -61,7 +61,7 @@ A project gets its profile in one of three places: the chat agent names it (or t
 
 The machine running the app keeps its `worker.toml` in step with the profiles: when the app starts, on every change from the app and every fifteen seconds, the app asks the daemon for the tables the profiled projects need (`GET /profiles/wanted`) and writes them (`POST /api/local/materialize`, `materialize` in `ui_server.py`):
 
-- a missing table is written with the role's definition (`adapter`, `model`, `effort`, and whichever of `endpoint`, `context`, `permission_mode`, `timeout`, `flags`, `env`, `mcp_servers` it sets, the endpoint resolved to `base_url`, `api_format` and `key_env`) and `concurrency`, plus the adapter settings of the machine's own table for that adapter (`config_dir`, `dangerously_skip_permissions`, `sandbox`, `timeout` …: the table named after the adapter, else the first one on it) and `profile = "<name>"`;
+- a missing table is written with the role's definition (`adapter`, `model`, `effort`, and whichever of `endpoint`, `context`, `permission_mode`, `timeout`, `max_turns`, `max_tokens`, `flags`, `env`, `mcp_servers` it sets, the endpoint resolved to `base_url`, `api_format` and `key_env`) and `concurrency`, plus the adapter settings of the machine's own table for that adapter (`config_dir`, `dangerously_skip_permissions`, `sandbox`, `timeout` …: the table named after the adapter, else the first one on it) and `profile = "<name>"`;
 - a table a profile wrote earlier is updated when the profile or a count changed, and removed once no project needs it (a `defined` list in the table records which keys the profile owns, so a key you added by hand stays);
 - the `[harnesses.*]` tables the profiles and the chat agent use are copied from the hub, marked `managed = true`;
 - a hand-written table with a wanted name is left alone and reported.

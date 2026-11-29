@@ -11,14 +11,72 @@ Download from the [Releases page](https://github.com/iamab0b/hiveswarm/releases)
 | platform | file | notes |
 |---|---|---|
 | Windows 10/11 | `Hiveswarm-Setup-<version>-win-x64.exe` | the installer; `Hiveswarm-<version>-win-x64-portable.exe` runs without installing. The engine runs inside WSL2. Unsigned: SmartScreen → More info → Run anyway |
-| macOS | `Hiveswarm-<version>-mac-arm64.dmg` (Apple silicon) / `-mac-x64.dmg` (Intel) | unsigned: the first time, right-click the app → Open |
+| macOS | `Hiveswarm-<version>-mac-arm64.dmg` (Apple silicon) / `-mac-x64.dmg` (Intel) | not notarized by Apple, so macOS asks before the first start: see [macOS](#macos) |
 | Linux | `Hiveswarm-<version>-linux-x86_64.AppImage` or `.deb` | `chmod +x` the AppImage |
 
-Inside the environment where the engine runs (your WSL2 distro on Windows, the machine itself elsewhere) you need Python 3.11+ with `venv`, git and tmux, and the agent CLIs you want to use, signed in:
+Inside the environment where the engine runs (your WSL2 distro on Windows, the machine itself elsewhere) you need Python 3.11+ with `venv`, git and tmux, and the agent CLIs you want to use, signed in. In WSL2 and on Linux:
 
 ```bash
 sudo apt update && sudo apt install -y python3 python3-venv git tmux
 ```
+
+On a Mac the two commands are different; they are in the next section.
+
+## macOS
+
+Supported from 0.5.1, on Apple silicon and Intel. The engine runs on the Mac itself; there is nothing like WSL in between.
+
+**1. What the engine needs.** In Terminal:
+
+```bash
+xcode-select --install
+```
+
+That installs Apple's command line tools, which is where `git` comes from. Then install [Homebrew](https://brew.sh) if you do not have it, and:
+
+```bash
+brew install tmux
+```
+
+Python does not have to be there: when the Mac has no Python 3.11 or newer, the app installs [uv](https://docs.astral.sh/uv/), which brings one for the engine alone.
+
+**2. The agent CLIs**, signed in, the same as anywhere. For Claude Code and Codex:
+
+```bash
+brew install node
+npm install -g @anthropic-ai/claude-code @openai/codex
+```
+
+**3. The app.** Download the `.dmg` for your chip (`arm64` for Apple silicon, `x64` for Intel), open it and drag Hiveswarm to Applications.
+
+**4. The first start.** The app is signed ad hoc and not notarized by Apple, so macOS stops it once:
+
+- macOS 15 and later: open Hiveswarm (macOS refuses), then System Settings → Privacy & Security, scroll down to the line about Hiveswarm and press **Open Anyway**.
+- macOS 14 and earlier: right-click the app → Open → Open.
+
+If macOS says the app *is damaged and can't be opened*, it means the same thing less politely. Remove the mark the browser put on the download:
+
+```bash
+xattr -dr com.apple.quarantine /Applications/Hiveswarm.app
+```
+
+**5. Once**, in Terminal, so sessions never stop at Claude's sign-in screen:
+
+```bash
+hm login claude
+```
+
+What is different on a Mac:
+
+- **PATH.** An app started from the Dock does not get your shell's PATH. Hiveswarm reads it from your login shell at every start (`zsh -lic` by default; bash and fish too), so what Terminal finds the app finds: Homebrew, nvm, `~/.local/bin`. If an agent shows as *not installed here* but runs in Terminal, its directory is being added somewhere your login shell does not read; put it in `~/.zprofile` and restart the app. `/opt/homebrew/bin` is on the PATH even when that reading fails.
+- **The machine's name** in the app and in agent ids is the one under System Settings → General → Sharing (Local hostname), because a Mac's host name changes with the network. `HIVESWARM_HOST` overrides it.
+- **No background service.** The engine runs while the app is open, or after you quit with *keep the swarm running*. There is no launchd unit; the systemd units in `deploy/` are for Linux hubs.
+- **The sandbox wrapper** (`scripts/hm-sandbox`, bubblewrap) is Linux only.
+- **Docker** is optional as everywhere: with Docker Desktop or colima running, acceptance commands run in a container; without, in the task's worktree.
+
+Without the app, the engine alone works the same way as on Linux ([quickstart.md](quickstart.md)): `brew install tmux uv`, install the wheel with `uv tool install`, `hm init`, `hm up`.
+
+**How far this has been tested.** The macOS support was written against how macOS behaves, its logic is unit-tested on Linux, and CI runs the engine's tests and the app's boot on a macOS runner. Nobody had opened the app on a Mac when 0.5.1 was released. If something does not work, the boot screen's log (also `~/Library/Application Support/Hiveswarm/logs/engine.log`) and the output of `hm report` say why; please open an issue with both.
 
 ## First run
 
@@ -26,7 +84,7 @@ The boot screen shows what the app is doing and its log:
 
 ![First run: installing the engine](screenshots/40-desktop-boot.png)
 
-1. **Checking** — it runs a login shell (through `wsl.exe` on Windows) and looks for `hm`.
+1. **Checking** — it runs a login shell (through `wsl.exe` on Windows) and looks for `hm`. It also notes in the log when `git` or `tmux` is missing, with the command that installs it on your system.
 2. **Installing** — when there is none, or an older version than the app ships, it creates `~/.hiveswarm/venv`, installs the bundled wheel into it, and links `hm`, `hiveswarm-worker`, `hiveswarm-mcp`, `hiveswarm-daemon` and `hiveswarm-decide` into `~/.local/bin`. About a minute.
 3. **Initialising** — when there is no `~/.hiveswarm/config.toml`, it runs `hm init --project demo`, which detects your agents and creates a demo repository.
 4. **Starting** — `hm up --no-open` starts the decide service, the daemon, a worker and the app server on `127.0.0.1:7790`; the window switches to the app as soon as it answers.
@@ -49,7 +107,7 @@ Open the boot screen from the tray menu ("Restart engine" shows it) or when the 
 |---|---|
 | WSL distro / user (Windows) | which distro runs the engine; blank means the default distro and its default user |
 | App port | where the app listens on `127.0.0.1` (default 7790) |
-| Shell | the login shell the engine commands run in; default `bash -lc`. The app prepends `~/.hiveswarm/venv/bin`, `~/.local/bin`, `~/.bun/bin`, `~/.cargo/bin` to `PATH` and sources nvm, so agents installed with npm through nvm are found |
+| Shell | the login shell the engine commands run in; default `bash -lc`. On Linux and macOS the PATH is read first from your own login shell (zsh on a Mac), so the engine sees what your terminal sees; in WSL it is read from bash. The app then prepends `~/.hiveswarm/venv/bin`, `~/.local/bin`, `~/.bun/bin`, `~/.cargo/bin`, appends Homebrew's directories and sources nvm. Setting a shell here replaces all of that with one command, for example `zsh -lic` |
 | keep the swarm running when I close the app | quit leaves `hm up` running; the next launch attaches to it |
 | open Hiveswarm when I sign in | registers the app as a login item |
 

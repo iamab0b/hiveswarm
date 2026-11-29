@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 import traceback
 from typing import Any
 
@@ -40,6 +41,26 @@ def _classify_pending() -> None:
         except Exception as e:
             log.error("classify %s failed: %s", t["id"], e)
             db.task_set_state(t["id"], "pending")
+
+
+_last_triage_pass = 0.0
+
+
+def _triage_first_pass(every: float = 5.0) -> None:
+    """Ask each project's lead, when one is running, to make the first pass over what is new in its triage."""
+    global _last_triage_pass
+    if time.monotonic() - _last_triage_pass < every:
+        return
+    _last_triage_pass = time.monotonic()
+    waiting = tracker.triage_waiting()
+    if not waiting:
+        return
+    from . import app as app_mod  # the daemon's own routes; imported late, they import this module
+    for project, rows in waiting.items():
+        if app_mod._live_lead(project) is None:
+            continue   # the hub's own suggestion stands until a lead is there to look
+        app_mod.brief_create(project, app_mod.BriefIn(text=tracker.triage_brief(project, rows), by="tracker"))
+        tracker.triage_asked([r["id"] for r in rows])
 
 
 def handoff_context(tid: str) -> str:
@@ -281,6 +302,7 @@ def loop(stop: threading.Event) -> None:
             _watch_stalls()
             try:
                 tracker.reconcile()
+                _triage_first_pass()
             except Exception as e:
                 log.warning("tracker reconcile failed: %s", e)
             routed = False

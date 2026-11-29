@@ -1,7 +1,7 @@
 {
   "name": "hiveswarm-desktop",
   "productName": "Hiveswarm",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Hiveswarm as a desktop app: starts the engine (in WSL2 on Windows, locally on Linux and macOS) and shows the swarm in its own window.",
   "license": "MIT",
   "author": {
@@ -34,6 +34,7 @@
   "build": {
     "appId": "dev.hiveswarm.desktop",
     "productName": "Hiveswarm",
+    "afterPack": "scripts/after-pack.js",
     "artifactName": "Hiveswarm-${version}-${os}-${arch}.${ext}",
     "directories": {
       "output": "release"

@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { toast } from "sonner";
 import { Loader2 } from "lucide-react";
-import { agentLabel, cn } from "@/lib/utils";
-import { connectApi, type Endpoint, type Harness } from "@/lib/work";
+import { age, agentLabel, cn } from "@/lib/utils";
+import { connectApi, type Endpoint, type Harness, type RegistryAgent, type RegistryListing } from "@/lib/work";
 import { AgentDot, EmptyState } from "./bits";
 import { Button } from "./ui/button";
 import { Card } from "./ui/card";
@@ -124,6 +124,7 @@ function HarnessDialog({ open, onOpenChange, initial, onSaved }: { open: boolean
     try {
       await connectApi.saveHarness({
         name: name.trim(), kind, note: note.trim() || null, models: list(models).length ? list(models) : null, efforts: list(efforts).length ? list(efforts) : null,
+        env: initial?.spec?.env && Object.keys(initial.spec.env).length ? initial.spec.env : null,  // set when it was installed from the registry; kept
         ...(kind === "acp" ? { command: words(command) } : { headless: headless.trim() ? words(headless) : null, interactive: interactive.trim() ? words(interactive) : null, prompt: stdin ? "stdin" : null }),
       });
       toast(`Harness ${name} saved. This machine's worker picks it up within a few seconds.`);
@@ -171,6 +172,102 @@ function HarnessDialog({ open, onOpenChange, initial, onSaved }: { open: boolean
   );
 }
 
+function registryWay(a: RegistryAgent): string {
+  if (a.how === "binary") return `a download for ${a.platform || "this machine"}, ${a.checksum ? "checked against the registry's checksum" : "with no checksum to check it against"}`;
+  if (a.how === "npx") return "run by npx, which fetches it the first time it starts";
+  if (a.how === "uvx") return "run by uvx, which fetches it the first time it starts";
+  return a.why_not || "cannot be installed on this machine";
+}
+
+/** The Agent Client Protocol registry: pick an agent, and Hiveswarm installs it on this machine and declares it as
+ *  a harness. Rows wrap; nothing in this dialog scrolls sideways. */
+function RegistryDialog({ open, onOpenChange, onInstalled }: { open: boolean; onOpenChange: (o: boolean) => void; onInstalled: () => void }) {
+  const [data, setData] = useState<RegistryListing | null>(null);
+  const [q, setQ] = useState("");
+  const [busy, setBusy] = useState<string | null>(null);
+  const [unchecked, setUnchecked] = useState<string | null>(null);
+  const load = useCallback((refresh = false) => {
+    connectApi.registry(refresh).then(setData).catch((e) => setData({ ok: false, reason: String((e as Error).message), agents: [] }));
+  }, []);
+  useEffect(() => { if (open) { setData(null); setQ(""); setUnchecked(null); load(); } }, [open, load]);
+  const install = async (a: RegistryAgent, allow = false) => {
+    if (a.how === "binary" && a.checksum === false && !allow) { setUnchecked(a.id); return; }
+    setBusy(a.id);
+    setUnchecked(null);
+    try {
+      const r = await connectApi.registryInstall(a.id, allow);
+      if (r.ok) {
+        toast.success(`${a.name} ${r.version} is installed and declared as the harness ${r.name}`, {
+          description: [r.first_start, "Sign it in the way its own page says, usually by running it once in a shell (Ctrl+Shift+S)."].filter(Boolean).join(" "), duration: 12000 });
+        onInstalled();
+        load();
+      } else {
+        toast.error(r.reason || "the install failed", { duration: 12000 });
+        if (r.installed) { onInstalled(); load(); }
+      }
+    } catch (e) {
+      toast.error(String((e as Error).message));
+    } finally {
+      setBusy(null);
+    }
+  };
+  const words = q.toLowerCase().split(/\s+/).filter(Boolean);
+  const rows = (data?.agents || []).filter((a) => words.every((w) => `${a.id} ${a.name} ${a.description} ${a.authors.join(" ")}`.toLowerCase().includes(w)));
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent wide data-registry-dialog>
+        <DialogHeader title="Agents from the ACP registry" description={`The public list of agents that speak the Agent Client Protocol. Installing one puts it on this machine${data?.host ? ` (${data.host})` : ""}, where its worker runs it, and declares it as a harness you can use in any profile.`} />
+        <DialogBody className="grid gap-3">
+          <div className="flex items-center gap-2">
+            <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search by name or what it does" autoFocus data-registry-search />
+            <Button size="sm" variant="ghost" onClick={() => { setData(null); load(true); }}>read again</Button>
+          </div>
+          {data === null ? <div className="flex min-h-[160px] items-center justify-center text-[12px] text-muted"><Loader2 className="mr-2 h-3.5 w-3.5 animate-spin" />reading the registry</div>
+            : !data.ok ? <EmptyState className="min-h-[160px]" title="The registry could not be read" hint={data.reason || "Check this machine's connection and try again."} />
+            : rows.length === 0 ? <EmptyState className="min-h-[160px]" title="Nothing matches" hint="Try another word, or declare the agent yourself with new harness." />
+            : (
+              <div className="max-h-[56vh] divide-y divide-border overflow-y-auto overflow-x-hidden rounded-md border border-border" data-registry-list>
+                {rows.map((a) => (
+                  <div key={a.id} className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-4 gap-y-1 px-3 py-2.5" data-registry-agent={a.id} data-installed={a.installed ? "true" : "false"}>
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                        <span className="text-[13px] font-medium text-fg">{a.name}</span>
+                        <span className="num text-[12px] text-muted">{a.version}</span>
+                        {a.license ? <span className={cn("text-[11.5px]", a.open ? "text-dim" : "text-accent")}>{a.license}</span> : <span className="text-[11.5px] text-accent">no license stated</span>}
+                        {a.authors.length ? <span className="text-[11.5px] text-dim">by {a.authors.join(", ")}</span> : null}
+                      </div>
+                      <div className="break-words text-[12.5px] leading-[18px] text-muted">{a.description}</div>
+                      <div className={cn("break-words text-[11.5px] leading-4", a.available ? "text-dim" : "text-muted")} data-registry-way>{registryWay(a)}{a.harness && a.harness !== a.id ? ` · declared as ${a.harness}` : ""}</div>
+                      {unchecked === a.id ? (
+                        <div className="mt-1.5 rounded-md border border-accent/50 bg-surface-2 px-2.5 py-2 text-[12px] leading-[18px] text-fg" data-registry-unchecked>
+                          The registry gives no checksum for this download, so Hiveswarm cannot check that it is what the registry meant. Install it only if you trust where it comes from.
+                          <span className="ml-2 inline-flex gap-1.5"><Button size="xs" variant="secondary" onClick={() => install(a, true)}>Install anyway</Button><Button size="xs" variant="ghost" onClick={() => setUnchecked(null)}>Cancel</Button></span>
+                        </div>
+                      ) : null}
+                    </div>
+                    <div className="flex shrink-0 flex-col items-end gap-1">
+                      {busy === a.id ? <span className="flex items-center text-[12px] text-muted"><Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />installing</span>
+                        : a.installed ? <>
+                          <span className="flex items-center gap-1.5 text-[12px] text-muted"><span className="h-1.5 w-1.5 rounded-full bg-success" />installed {a.installed.version}</span>
+                          {a.update && a.available ? <Button size="xs" variant="secondary" disabled={!!busy} onClick={() => install(a)} data-registry-update>update to {a.version}</Button> : null}
+                        </> : a.available ? <Button size="sm" variant="secondary" disabled={!!busy} onClick={() => install(a)} data-registry-install>Install</Button>
+                        : <span className="max-w-[180px] text-right text-[11.5px] leading-4 text-dim">not for this machine</span>}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          <div className="text-[11.5px] leading-[17px] text-dim">
+            {data?.ok ? <>{data.count} agents from <span className="mono break-all">{data.source}</span>{data.fetched_at ? `, read ${age(data.fetched_at)} ago` : ""}{data.stale ? " (it could not be reached just now; this is the last copy)" : ""}. </> : null}
+            Hiveswarm downloads what the registry names and checks a download against the registry's checksum when there is one. It does not review the agents, and it does not sign them in.
+          </div>
+        </DialogBody>
+        <DialogFooter><Button variant="primary" onClick={() => onOpenChange(false)}>Done</Button></DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 /** Where models are served from, and the harnesses that can drive them. Any agent definition may use any of them. */
 export function EndpointsAndHarnesses() {
   const [endpoints, setEndpoints] = useState<Endpoint[] | null>(null);
@@ -179,6 +276,7 @@ export function EndpointsAndHarnesses() {
   const [epOpen, setEpOpen] = useState(false);
   const [ha, setHa] = useState<Harness | null>(null);
   const [haOpen, setHaOpen] = useState(false);
+  const [regOpen, setRegOpen] = useState(false);
   const load = useCallback(() => {
     connectApi.endpoints().then(setEndpoints).catch(() => setEndpoints([]));
     connectApi.harnesses().then(setHarnesses).catch(() => setHarnesses([]));
@@ -217,8 +315,11 @@ export function EndpointsAndHarnesses() {
       <div data-harnesses>
         <div className="mb-2 flex items-end justify-between gap-3">
           <div><div className="text-label text-fg">Harnesses</div>
-            <div className="text-[12px] text-muted">What drives an agent. Six are built in; add any other agent that speaks the Agent Client Protocol, or any command-line tool by its command template. Each can then be a lead, a coder or, for ACP agents, the chat agent.</div></div>
-          <Button size="sm" variant="secondary" onClick={() => { setHa(null); setHaOpen(true); }} data-new-harness>new harness</Button>
+            <div className="text-[12px] text-muted">What drives an agent. Six are built in; install one from the Agent Client Protocol registry, or declare any other ACP agent or command-line tool yourself. Each can then be a lead, a coder or, for ACP agents, the chat agent.</div></div>
+          <div className="flex shrink-0 gap-2">
+            <Button size="sm" variant="secondary" onClick={() => setRegOpen(true)} data-open-registry>from the registry</Button>
+            <Button size="sm" variant="secondary" onClick={() => { setHa(null); setHaOpen(true); }} data-new-harness>new harness</Button>
+          </div>
         </div>
         <Card className="divide-y divide-border overflow-hidden">
           {[...declared, ...builtin].map((h) => (
@@ -236,6 +337,7 @@ export function EndpointsAndHarnesses() {
       </div>
       <EndpointDialog open={epOpen} onOpenChange={setEpOpen} initial={ep} onSaved={reload} />
       <HarnessDialog open={haOpen} onOpenChange={setHaOpen} initial={ha} onSaved={reload} />
+      <RegistryDialog open={regOpen} onOpenChange={setRegOpen} onInstalled={reload} />
     </div>
   );
 }

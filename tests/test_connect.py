@@ -2,7 +2,6 @@
 on something other than Claude Code, plain shell tiles, and routing that respects a model's context length."""
 from __future__ import annotations
 
-import socket
 import sys
 import time
 import tomllib
@@ -12,8 +11,9 @@ import httpx
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from conftest import make_repo, needs_tmux  # noqa: E402
+from hiveswarm import machine  # noqa: E402
 
-HOST = socket.gethostname()
+HOST = machine.name()
 ACP = {"name": "fakeacp", "kind": "acp", "command": ["acp-agent"], "note": "the test suite's ACP agent"}
 ROUTER = {"name": "router", "format": "openai", "base_url": "http://127.0.0.1:9/v1", "key_env": "ROUTER_KEY",
           "models": {"qwen/qwen3-coder": 262144, "fake-large": 64000}}

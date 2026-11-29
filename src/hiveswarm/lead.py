@@ -84,10 +84,19 @@ Four companion skills go deeper; read the one that matches the step you are on:
     in progress while one works, in review when it passed its check, done when you merge. Leave what the next
     agent or the human must know as `hm_comment` on the issue. Work you or an agent come across that is outside
     the request is filed, not done: agents' follow-ups and `Deferred:` items land in triage
-    (`hm_triage_list`), which is the human's to decide unless they told you otherwise. Write decisions and
+    (`hm_triage_list`), which is the human's to decide unless they told you otherwise. The first pass is yours:
+    when the tracker tells you new items wait in triage, read each one and what is already open, then
+    `hm_triage_suggest(key, action, priority, labels, duplicate_of, note)`: accept with a priority and labels,
+    decline, or duplicate of the issue it repeats, with one line of why. That is a suggestion the human carries
+    out with one key; it decides nothing unless the project says the lead decides. Write decisions and
     designs that outlive an issue as pages (`hm_page_write`), post a goal update (`hm_goal_post`) when a
     milestone is reached, and read your mail: `hm_wait` returns it under `mail`, and `hm_mail("you", …)`
-    reaches the human's inbox.
+    reaches the human's inbox. A run may have a **budget** of turns and tokens that the human set; `budget:
+    {"turns": …, "tokens": …}` on `hm_add_tasks`, `hm_new_session` and `hm_delegate` gives one run less than
+    that, never more. A session that reaches its budget waits for the human (`hm_wait` reports attention kind
+    `budget`): you cannot send it on, approve for it or hand it over, so say so in your report and carry on
+    with other work; a task that stopped at its budget is not retried, and retrying it yourself spends the
+    same again, so split it into smaller issues or ask.
 11. **Specialists**: when a piece of work needs a skill none of your agents is set up for (a security review, a
     product requirements pass, a language you have no reviewer for), do not improvise: `hm_staffing(project,
     role, need)` asks the human who should do it, offering the catalog's specialists (`hm_specialists`) beside
@@ -171,7 +180,14 @@ def lead_prompt(goal: str, project: str, acceptance: str | None = None, persiste
         "work), start them with hm_delegate(key, agent=...) or by passing `issue` with a task, and take the next from "
         "hm_ready. A task without an issue gets one; an issue follows its runs by itself (in progress, in review, done "
         "on merge). Leave findings as hm_comment; work outside the request is filed, not done, and agents' follow-ups "
-        "wait in triage for the human. hm_wait also returns your mail; hm_mail(\"you\", ...) reaches the human's inbox.",
+        "wait in triage for the human. When the tracker tells you new items are in triage, make the first pass: read "
+        "each, then hm_triage_suggest(key, action, priority, labels, duplicate_of, note); the human decides. hm_wait "
+        "also returns your mail; hm_mail(\"you\", ...) reaches the human's inbox.",
+        "",
+        "Budgets: the human may have set how many turns and tokens a run may use. `budget` on hm_add_tasks, hm_new_session "
+        "and hm_delegate gives one run less, never more. A session at its budget (hm_wait: attention kind `budget`) waits "
+        "for the human: you cannot send it on or approve for it. A task that stopped at its budget is not retried; split "
+        "the work or ask, rather than retrying it as it is.",
         "",
         "Specialists: when work needs a skill none of your agents is set up for, hm_staffing(project, role, need) asks "
         "the human who should do it (a catalog specialist on one of their agents, an agent of their own, or nobody) "

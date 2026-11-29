@@ -17,13 +17,18 @@ Who did something is a short string: `you`, `lead`, `chat`, an agent id, or `hiv
 """
 from __future__ import annotations
 
+import contextlib
+import datetime
 import json
+import logging
 import re
 import time
 from typing import Any
 
 from . import db
 from .config import load_current
+
+log = logging.getLogger("hiveswarm.tracker")
 
 YOU = "you"
 HUB = "hiveswarm"
@@ -192,7 +197,8 @@ def attention(tid: str, project: str, att: dict[str, Any] | None, agent: str | N
         return
     kind = str(att.get("kind") or "input")
     title = {"permission": "asks for approval", "question": "asks a question", "input": "finished its turn and waits for you",
-             "usage_limit": "hit a usage limit", "failed": "stopped with an error", "handoff": "was handed off"}.get(kind, "needs you")
+             "usage_limit": "hit a usage limit", "budget": "reached its budget", "failed": "stopped with an error",
+             "handoff": "was handed off"}.get(kind, "needs you")
     issue = db.one("SELECT issue_id FROM tasks WHERE id = ?", tid)
     notify("attention", f"{agent or 'An agent'} {title}", str(att.get("summary") or ""), project=project,
            issue_id=issue["issue_id"] if issue else None, task_id=tid, actor=agent or "agent", ref=ref)
@@ -212,6 +218,7 @@ def _plain(row: Any) -> dict[str, Any]:
     d = dict(row)
     d["labels"] = _j(d.get("labels"), [])
     d["subscribers"] = _j(d.get("subscribers"), [])
+    d["suggestion"] = _j(d.get("suggestion"), None)
     d["category"] = CATEGORY.get(d["status"], "backlog")
     d.pop("run_sig", None)
     return d
@@ -546,6 +553,11 @@ def create(project: str, title: str, description: str = "", status: str | None =
         _event(iid, actor, "created", None, {"status": status}, c=c)
     if status == "triage":
         applied = apply_rules(iid)
+        if not applied:
+            try:
+                first_look(iid)
+            except Exception as e:  # a suggestion is a convenience; filing an issue never fails over it
+                log.warning("no first look at %s: %s", key, e)
         if not applied and not quiet:
             notify("triage", f"{key} is in triage: {title}", (description or "")[:400], project=project, issue_id=iid, actor=actor, ref=f"triage:{iid}")
     _views_notify(iid)
@@ -649,6 +661,11 @@ def update(ref: str, actor: str | None = YOU, **changes: Any) -> dict[str, Any]:
                    issue_id=row["id"], actor=actor)
     if sets.get("owner") == YOU and actor not in (YOU, None, HUB) and row["status"] != "triage":
         notify("assigned", f"{row['key']} was assigned to you by {actor}: {row['title']}", "", project=project, issue_id=row["id"], actor=actor)
+    if sets.get("status") == "done":
+        try:
+            close_out(row["id"])
+        except Exception as e:  # the recap is a convenience; closing an issue never fails over it
+            log.warning("could not write the recap of %s: %s", row["key"], e)
     return get(row["id"])
 
 
@@ -780,6 +797,176 @@ def triage(ref: str, action: str, actor: str | None = YOU, status: str | None = 
     raise TrackerError("action is accept, decline, duplicate or snooze")
 
 
+# ── the first pass over triage ───────────────────────────────────────────
+#
+# Everything that lands in triage gets a first look before you do: the hub's own (likely duplicates by wording, a
+# label and a priority from what the text says), and then the project's lead when one is running, which reads the
+# issue and replaces the hub's guess with its own. Both only suggest. You decide, with one key; a project can
+# instead let its lead decide, or switch the pass off.
+
+FIRST_PASS = ("suggest", "decide", "off")
+_STOP = set("the a an and or of to in on for with by from at is are was were be been it its this that these those as into not no do does "
+            "did has have had can could should would will when while if then than so we you they them our your their add adds added "
+            "make makes use uses using new fix fixes fixed file files code issue".split())
+_LABEL_WORDS = {"bug": ("bug", "crash", "crashes", "error", "errors", "exception", "traceback", "broken", "fails", "failure", "wrong",
+                        "regression", "swallows", "silently"),
+                "tests": ("test", "tests", "testing", "coverage", "untested", "flaky"),
+                "docs": ("docs", "doc", "readme", "documentation", "docstring", "changelog", "comment"),
+                "security": ("security", "vulnerability", "vulnerable", "injection", "secret", "secrets", "token", "password", "xss", "csrf",
+                             "leak", "leaks", "unsafe"),
+                "performance": ("slow", "performance", "latency", "memory", "timeout", "bottleneck"),
+                "chore": ("rename", "cleanup", "refactor", "tidy", "lint", "typo", "dead", "unused", "deprecated")}
+_URGENT = ("crash", "crashes", "data loss", "corrupt", "security", "vulnerab", "secret", "leak", "injection", "outage", "production")
+_MINOR = ("typo", "rename", "cleanup", "tidy", "nit", "wording", "cosmetic", "comment")
+
+
+def first_pass(project: str, cfg: Any = None) -> str:
+    """How a project's triage gets its first pass: `suggest` (the default), `decide` (the lead's suggestion is
+    carried out at once) or `off`."""
+    cfg = cfg or load_current()
+    mode = str(((cfg.project(project) or {}).get("triage") or {}).get("first_pass") or "suggest")
+    return mode if mode in FIRST_PASS else "suggest"
+
+
+def first_pass_set(project: str, mode: str) -> str:
+    if mode not in FIRST_PASS:
+        raise TrackerError("the first pass is one of " + ", ".join(FIRST_PASS))
+    from . import tomledit
+    from .config import config_path, load
+    if not load_current().project(project):
+        raise NotFound(f"no project {project}")
+    tomledit.update_section(config_path(), f"projects.{project}.triage", {"first_pass": mode})
+    load.cache_clear()
+    return mode
+
+
+def _words(text: str | None) -> set[str]:
+    return {w for w in re.findall(r"[a-z0-9_]{3,}", (text or "").lower()) if w not in _STOP}
+
+
+def similar(issue_id: str, limit: int = 3) -> list[dict[str, Any]]:
+    """Open issues of the same project whose wording is close to this one's, closest first: `score` is 0 to 1."""
+    row = db.one("SELECT * FROM issues WHERE id = ?", issue_id)
+    if row is None:
+        return []
+    mine_t, mine_all = _words(row["title"]), _words(f"{row['title']} {row['description']}")
+    if not mine_t:
+        return []
+    out = []
+    for o in db.all_("SELECT id, key, title, description, status FROM issues WHERE project = ? AND id != ? AND status NOT IN ('canceled', 'duplicate') "
+                     "ORDER BY created_at DESC LIMIT 400", row["project"], issue_id):
+        t, a = _words(o["title"]), _words(f"{o['title']} {o['description']}")
+        if not t:
+            continue
+        title = len(mine_t & t) / len(mine_t | t)
+        body = len(mine_all & a) / len(mine_all | a) if mine_all and a else 0.0
+        score = round(max(title, 0.6 * title + 0.4 * body), 2)
+        if score >= 0.34:
+            out.append({"key": o["key"], "title": o["title"], "status": o["status"], "score": score})
+    out.sort(key=lambda x: -x["score"])
+    return out[:limit]
+
+
+def first_look(issue_id: str) -> dict[str, Any] | None:
+    """The hub's own suggestion for an issue in triage, from its wording alone. Kept on the issue until the lead or
+    you say something better."""
+    row = db.one("SELECT * FROM issues WHERE id = ?", issue_id)
+    if row is None or row["status"] != "triage" or first_pass(row["project"]) == "off":
+        return None
+    text = f"{row['title']} {row['description']}".lower()
+    words = _words(text)
+    close = similar(issue_id)
+    dup = close[0] if close and close[0]["score"] >= 0.72 else None
+    have = set(_j(row["labels"], []))
+    labels = [name for name, ws in _LABEL_WORDS.items() if name not in have and words & set(ws)][:2]
+    prio = 2 if any(w in text for w in _URGENT) else 4 if any(w in words for w in _MINOR) else 3
+    note = (f"Reads like {dup['key']} ({dup['title']})." if dup else
+            f"Close to {', '.join(c['key'] for c in close)}; not the same." if close else "")
+    sug = {"by": HUB, "action": "duplicate" if dup else "accept", "priority": None if dup else prio, "labels": [] if dup else labels,
+           "duplicate_of": dup["key"] if dup else None, "similar": [{"key": c["key"], "title": c["title"], "score": c["score"]} for c in close],
+           "note": note, "ts": db.now()}
+    db.run("UPDATE issues SET suggestion = ? WHERE id = ?", json.dumps(sug), issue_id)
+    return sug
+
+
+def suggest(ref: str, actor: str | None, action: str = "accept", priority: Any = None, labels: Any = None, duplicate_of: str | None = None,
+            note: str = "") -> dict[str, Any]:
+    """Say what should happen to an issue in triage without doing it: accept (with a priority and labels), decline,
+    or duplicate of another. It shows beside the issue and you carry it out with one key. In a project whose first
+    pass is set to `decide`, a suggestion from an agent is carried out at once."""
+    row = resolve(ref)
+    if row["status"] != "triage":
+        raise Conflict(f"{row['key']} is not in triage (it is {STATUS_LABEL[row['status']].lower()})")
+    if action not in ("accept", "decline", "duplicate"):
+        raise TrackerError("a suggestion is accept, decline or duplicate")
+    dup = None
+    if action == "duplicate":
+        if not duplicate_of:
+            raise TrackerError("duplicate of which issue?")
+        dup = resolve(duplicate_of)
+        if dup["id"] == row["id"] or dup["project"] != row["project"]:
+            raise TrackerError("a duplicate is of another issue in the same project")
+    old = _j(row["suggestion"], {}) or {}
+    sug = {"by": actor or YOU, "action": action, "priority": _priority(priority) if priority not in (None, "") and action == "accept" else None,
+           "labels": _labels(labels) if action == "accept" else [], "duplicate_of": dup["key"] if dup is not None else None,
+           "similar": old.get("similar") or [], "note": _one_line(note, 400), "ts": db.now(), "asked": old.get("asked")}
+    db.run("UPDATE issues SET suggestion = ?, updated_at = ? WHERE id = ?", json.dumps(sug), db.now(), row["id"])
+    _event(row["id"], actor, "suggested", sug["note"] or None, {k: sug[k] for k in ("action", "priority", "labels", "duplicate_of")})
+    if actor not in (YOU, HUB, None) and first_pass(row["project"]) == "decide":
+        out = apply_suggestion(row["id"], actor)
+        out["applied"] = True
+        return out
+    return get(row["id"])
+
+
+def apply_suggestion(ref: str, actor: str | None = YOU) -> dict[str, Any]:
+    """Carry out what was suggested for an issue in triage."""
+    row = resolve(ref)
+    sug = _j(row["suggestion"], None)
+    if not sug:
+        raise TrackerError(f"nothing was suggested for {row['key']}")
+    if sug["action"] == "duplicate":
+        return triage(row["id"], "duplicate", actor, of=sug.get("duplicate_of"))
+    if sug["action"] == "decline":
+        return triage(row["id"], "decline", actor, reason=sug.get("note") or "")
+    return triage(row["id"], "accept", actor, priority=sug.get("priority"), labels=sug.get("labels") or None)
+
+
+def triage_waiting(min_age: int = 6) -> dict[str, list[dict[str, Any]]]:
+    """Per project, the issues in triage that the lead has not been asked to look at yet. A few seconds old at
+    least, so a burst of filings is one request."""
+    out: dict[str, list[dict[str, Any]]] = {}
+    for r in db.all_("SELECT id, key, title, project, created_by, suggestion FROM issues WHERE status = 'triage' AND created_at <= ? "
+                     "AND (snoozed_until IS NULL OR snoozed_until <= ?) ORDER BY created_at LIMIT 200", db.now() - min_age, db.now()):
+        sug = _j(r["suggestion"], {}) or {}
+        if sug.get("asked") or sug.get("by") not in (None, HUB):
+            continue
+        out.setdefault(r["project"], []).append(dict(r))
+    return {p: rows for p, rows in out.items() if first_pass(p) != "off"}
+
+
+def triage_asked(ids: list[str]) -> None:
+    for iid in ids:
+        row = db.one("SELECT suggestion FROM issues WHERE id = ?", iid)
+        if row is not None:
+            sug = _j(row["suggestion"], {}) or {}
+            sug["asked"] = db.now()
+            db.run("UPDATE issues SET suggestion = ? WHERE id = ?", json.dumps(sug), iid)
+
+
+def triage_brief(project: str, rows: list[dict[str, Any]]) -> str:
+    """What the lead is told when new work waits in triage."""
+    mode = first_pass(project)
+    listed = "\n".join(f"- {r['key']}: {r['title']} (filed by {r['created_by'] or 'someone'})" for r in rows[:12])
+    more = f"\n- and {len(rows) - 12} more (hm_triage_list)" if len(rows) > 12 else ""
+    tail = ("This project lets you decide: what you suggest is carried out at once." if mode == "decide" else
+            "Suggest only: the human decides, and sees your suggestion beside each issue.")
+    return (f"{len(rows)} new item{'s' if len(rows) != 1 else ''} in {project}'s triage:\n{listed}{more}\n\n"
+            "Make the first pass now, before going back to what you were doing: read each one (hm_issue), check it against what is already "
+            "open (hm_issues), then hm_triage_suggest(key, action, priority, labels, duplicate_of, note) with accept, decline or duplicate "
+            f"and one line of why. {tail}")
+
+
 # ── triage rules ─────────────────────────────────────────────────────────
 
 def rules(project: str) -> list[dict[str, Any]]:
@@ -850,6 +1037,63 @@ def apply_rules(issue_id: str) -> str | None:
 
 # ── runs ─────────────────────────────────────────────────────────────────
 
+def _one_line(text: str | None, limit: int) -> str:
+    text = " ".join((text or "").split())
+    return text if len(text) <= limit else text[:limit].rsplit(" ", 1)[0] + "…"
+
+
+def recap(issue_id: str) -> str:
+    """What a finished issue came to, in a few lines: who did it, what changed, how it was checked, and what the
+    agent and the people around it said. Written from what the hub already holds; no model is asked."""
+    row = db.one("SELECT * FROM issues WHERE id = ?", issue_id)
+    if row is None:
+        return ""
+    rs = runs(issue_id)
+    good = [r for r in rs if r["state"] == "done"] or rs
+    agents = list(dict.fromkeys(r["agent"] for r in good if r["agent"]))
+    how = "done" + (f" by {', '.join(agents)}" if agents else " by hand")
+    facts = []
+    if rs:
+        facts.append(f"{len(rs)} run{'s' if len(rs) != 1 else ''}")
+    if any(r["merged_at"] for r in rs):
+        facts.append("merged")
+    lines = [f"{row['key']} {row['title']}: {how}" + (f" ({', '.join(facts)})" if facts else "") + "."]
+    last = good[-1] if good else None
+    handoff: dict[str, Any] = {}
+    if last:
+        att = db.one("SELECT diff_stat, handoff FROM attempts WHERE task_id = ? ORDER BY started_at DESC LIMIT 1", last["id"])
+        stat = (att["diff_stat"] if att else None) or ""
+        files = [ln.split("|")[0].strip() for ln in stat.splitlines() if "|" in ln]
+        total = next((ln.strip() for ln in reversed(stat.splitlines()) if "changed" in ln), "")
+        if files:
+            lines.append("Changed: " + ", ".join(files[:8]) + (f" and {len(files) - 8} more" if len(files) > 8 else "") + (f" ({total})" if total else ""))
+        handoff = _j(att["handoff"] if att else None, {}) or {}
+    for label, k in (("The agent says it changed", "changed"), ("Tested", "tested"), ("Left for later", "deferred")):
+        items = [str(x) for x in (handoff.get(k) or []) if str(x).strip()]
+        if items:
+            lines.append(f"{label}: " + _one_line("; ".join(items), 320))
+    if (row["acceptance"] or "").strip():
+        lines.append(f"Check: {_one_line(row['acceptance'], 160)}")
+    said = [e for e in events(issue_id) if e["kind"] == "comment" and e["actor"] != HUB][-2:]
+    for e in said:
+        lines.append(f"Comment ({e['actor'] or 'someone'}): {_one_line(e['body'], 220)}")
+    return "\n".join(lines)[:1600]
+
+
+def close_out(issue_id: str) -> str:
+    """Keep the recap of an issue that was just finished: on the issue, and in the project's memory when memory
+    is on, so a later plan recalls what was done without reading the whole history."""
+    text = recap(issue_id)
+    row = db.one("SELECT key, project, labels, recap FROM issues WHERE id = ?", issue_id)
+    if row is None or not text or text == (row["recap"] or ""):
+        return text
+    db.run("UPDATE issues SET recap = ? WHERE id = ?", text, issue_id)
+    from . import memory
+    if memory.enabled():
+        memory.remember(text, row["project"], False, [row["project"], "issue", row["key"], *_j(row["labels"], [])], "tracker")
+    return text
+
+
 def run_spec(issue: dict[str, Any], note: str = "") -> str:
     """What an agent is told when it is given an issue."""
     parts = [f"{issue['key']}: {issue['title']}"]
@@ -858,6 +1102,13 @@ def run_spec(issue: dict[str, Any], note: str = "") -> str:
     par = issue.get("parent")
     if par:
         parts.append(f"This is part of {par['key']}: {par['title']}.")
+    before = []
+    for b in ((issue.get("relations") or {}).get("blocked_by") or [])[:4]:
+        done = db.one("SELECT recap FROM issues WHERE key = ? AND status = 'done'", b["key"])
+        if done and (done["recap"] or "").strip():
+            before.append("- " + done["recap"].strip().replace("\n", "\n  "))
+    if before:
+        parts.append("Finished before this, which it builds on:\n" + "\n".join(before))
     last = [e for e in (issue.get("events") or []) if e["kind"] == "comment"][-5:]
     if last:
         parts.append("Comments on the issue so far:\n" + "\n".join(f"- {e['actor'] or 'someone'}: {(e['body'] or '').strip()[:600]}" for e in last))
@@ -926,8 +1177,13 @@ def sync_issue(issue_id: str) -> str | None:
         notify("review", f"{row['key']} is ready for review: {row['title']}", f"{last['claimed_by'] or 'An agent'} finished and the result passed its check.",
                project=row["project"], issue_id=issue_id, task_id=review[-1]["id"], actor=last["claimed_by"] or HUB, ref=f"review:{issue_id}")
     elif want == "todo":
-        _event(issue_id, HUB, "comment", f"The run on {last['claimed_by'] or 'its agent'} ended as {last['state']}; back to Todo.")
-        notify("failed", f"{row['key']}: the run {'failed' if last['state'] == 'failed' else 'was stopped'}: {row['title']}", "",
+        att = db.one("SELECT agent, outcome FROM attempts WHERE task_id = ? ORDER BY started_at DESC, rowid DESC LIMIT 1", last["id"])
+        budget = bool(att and att["outcome"] == "budget")
+        who = last["claimed_by"] or (att["agent"] if att else None) or "its agent"
+        _event(issue_id, HUB, "comment", f"The run on {who} stopped at its budget and was not retried; back to Todo. Start it again "
+                                         "with a larger budget, or split the issue." if budget else
+               f"The run on {who} ended as {last['state']}; back to Todo.")
+        notify("failed", f"{row['key']}: the run {'stopped at its budget' if budget else 'failed' if last['state'] == 'failed' else 'was stopped'}: {row['title']}", "",
                project=row["project"], issue_id=issue_id, task_id=last["id"], actor=last["claimed_by"] or HUB, ref=f"failed:{issue_id}")
     elif want == "done":
         resolve_notifications(f"review:{issue_id}")
@@ -1015,6 +1271,64 @@ def goal_get(ref: str, project: str | None = None) -> dict[str, Any]:
     if not g:
         raise NotFound(f"no goal {ref}")
     return _goal_view(g, full=True)
+
+
+_OUT_OF_SCOPE = ("canceled", "duplicate", "triage")
+
+
+def goal_progress(ref: str, project: str | None = None) -> dict[str, Any]:
+    """How a goal's scope and its finished work moved over time, rebuilt from the issues' own history: one point at
+    each moment a count changed (a step graph, not a daily sample). `scope` is the issues that count towards the
+    goal, `started` those in progress or in review, `done` those finished."""
+    g = db.one("SELECT * FROM goals WHERE id = ?", ref) or (db.one("SELECT * FROM goals WHERE name = ? AND project = ?", ref, project) if project else None)
+    if not g:
+        raise NotFound(f"no goal {ref}")
+    gid = g["id"]
+    ids = {r["id"] for r in db.all_("SELECT id FROM issues WHERE goal_id = ?", gid)}
+    ids |= {r["issue_id"] for r in db.all_("SELECT DISTINCT issue_id FROM issue_events WHERE kind = 'goal' AND data LIKE ?", f"%{gid}%")}
+    moves: list[tuple[int, int, str, bool, str]] = []   # ts, order, issue, in the goal, status
+    n = 0
+    for iid in ids:
+        row = db.one("SELECT id, status, goal_id, created_at FROM issues WHERE id = ?", iid)
+        if not row:
+            continue
+        evs = [(e["ts"], e["kind"], _j(e["data"], {})) for e in
+               db.all_("SELECT ts, kind, data FROM issue_events WHERE issue_id = ? AND kind IN ('created', 'status', 'goal') ORDER BY ts, rowid", iid)]
+        first_status = next((d.get("from") for _, k, d in evs if k == "status"), None)
+        status = next((d.get("status") for _, k, d in evs if k == "created"), None) or first_status or row["status"]
+        goal = next((d.get("from") for _, k, d in evs if k == "goal"), row["goal_id"]) if any(k == "goal" for _, k, _ in evs) else row["goal_id"]
+        moves.append((row["created_at"], n, iid, goal == gid, status))
+        for ts, kind, d in evs:
+            if kind == "status" and d.get("to"):
+                status = d["to"]
+            elif kind == "goal":
+                goal = d.get("to")
+            else:
+                continue
+            n += 1
+            moves.append((ts, n, iid, goal == gid, status))
+        n += 1
+    moves.sort()
+    state: dict[str, tuple[bool, str]] = {}
+    points: list[dict[str, int]] = []
+    last: tuple[int, int, int] | None = None
+    for i, (ts, _, iid, inside, status) in enumerate(moves):
+        state[iid] = (inside, status)
+        if i + 1 < len(moves) and moves[i + 1][0] == ts:
+            continue  # several changes in the same second are one step
+        live = [s for inside_, s in state.values() if inside_ and s not in _OUT_OF_SCOPE]
+        now = (len(live), sum(1 for s in live if s in ("in_progress", "in_review")), sum(1 for s in live if s == "done"))
+        if now != last:
+            points.append({"ts": ts, "scope": now[0], "started": now[1], "done": now[2]})
+            last = now
+    start = min([g["created_at"], *(p["ts"] for p in points)])
+    target = None
+    if g["target_date"]:
+        with contextlib.suppress(ValueError):
+            target = int(datetime.datetime.strptime(str(g["target_date"])[:10], "%Y-%m-%d").replace(tzinfo=datetime.UTC).timestamp()) + 86399
+    end = g["completed_at"] if g["status"] == "completed" and g["completed_at"] else db.now()
+    return {"goal": gid, "name": g["name"], "start": start, "end": max(end, start), "target": target, "status": g["status"], "points": points,
+            "now": {"scope": last[0], "started": last[1], "done": last[2]} if last else {"scope": 0, "started": 0, "done": 0}}
 
 
 def goals(project: str | None = None, include_closed: bool = True) -> list[dict[str, Any]]:

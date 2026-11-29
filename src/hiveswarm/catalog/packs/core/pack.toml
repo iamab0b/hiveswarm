@@ -6,72 +6,86 @@ revision = "4adeee6732a12d1540f49a4d50a38ce8c97f9a53"
 notice = "Role cards and skills from ECC by Affaan Mustafa, MIT license, copied unchanged; see LICENSE in this folder."
 
 [specialists.planner]
+summary = "Breaks a feature or refactor into an ordered, checkable plan before any code is written."
 roles = ["planning"]
 skills = ["search-first"]
 harness = "claude_code"
 model = "opus"
 
 [specialists.architect]
+summary = "Designs the system: structure, trade-offs and the decisions worth recording."
 roles = ["architecture", "planning"]
 skills = ["architecture-decision-records", "api-design", "backend-patterns"]
 harness = "claude_code"
 model = "opus"
 
 [specialists.code-reviewer]
+summary = "Reviews a change for quality, security and maintainability."
 roles = ["review"]
 skills = ["coding-standards", "error-handling"]
 harness = "claude_code"
 model = "sonnet"
 
 [specialists.silent-failure-hunter]
+summary = "Finds swallowed errors, bad fallbacks and failures that pass silently."
 roles = ["review"]
 skills = ["error-handling"]
 harness = "claude_code"
 model = "sonnet"
 
 [specialists.tdd-guide]
+title = "TDD guide"
+summary = "Writes the tests first, then the code, and keeps coverage up."
 roles = ["testing"]
 skills = ["tdd-workflow", "verification-loop"]
 harness = "claude_code"
 model = "sonnet"
 
 [specialists.e2e-runner]
+title = "End-to-end runner"
+summary = "Writes, runs and maintains end-to-end browser tests."
 roles = ["testing", "frontend"]
 skills = ["e2e-testing"]
 harness = "claude_code"
 model = "sonnet"
 
 [specialists.build-error-resolver]
+summary = "Gets a failing build or type check green with the smallest change."
 roles = ["build"]
 skills = ["verification-loop"]
 harness = "claude_code"
 model = "sonnet"
 
 [specialists.refactor-cleaner]
+summary = "Finds dead code and duplicates and removes them safely."
 roles = ["refactor"]
 skills = ["coding-standards"]
 harness = "claude_code"
 model = "sonnet"
 
 [specialists.code-simplifier]
+summary = "Simplifies recently changed code without changing what it does."
 roles = ["refactor"]
 skills = ["coding-standards"]
 harness = "claude_code"
 model = "sonnet"
 
 [specialists.doc-updater]
+summary = "Brings READMEs, guides and code maps up to date with the code."
 roles = ["docs"]
 skills = []
 harness = "claude_code"
 model = "haiku"
 
 [specialists.performance-optimizer]
+summary = "Finds bottlenecks and makes slow code, bundles and renders faster."
 roles = ["performance"]
 skills = ["backend-patterns", "frontend-patterns"]
 harness = "claude_code"
 model = "sonnet"
 
 [specialists.database-reviewer]
+summary = "Reviews PostgreSQL schemas, migrations and queries for speed and safety."
 roles = ["data", "review"]
 skills = ["postgres-patterns", "database-migrations"]
 harness = "claude_code"

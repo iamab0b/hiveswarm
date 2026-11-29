@@ -7,7 +7,21 @@ from typing import Any
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from pydantic import BaseModel
 
-from .. import advisor, db, directives, memory, overlaps, perf, profiles, rulesets, sessions, tracker, worktree
+from .. import (
+    advisor,
+    budgets,
+    db,
+    directives,
+    machine,
+    memory,
+    overlaps,
+    perf,
+    profiles,
+    rulesets,
+    sessions,
+    tracker,
+    worktree,
+)
 from .. import chat as chat_mod
 from .. import projects as projects_mod
 from ..config import env_secret, load, load_current
@@ -41,6 +55,7 @@ class TaskAdd(BaseModel):
     agent: str | None = None
     issue: str | None = None       # the issue this is a run of (`ORB-12`); without one the task gets an issue of its own
     specialist: str | None = None  # a specialist from the catalog to work as
+    budget: dict[str, Any] | None = None  # {turns, tokens} for this run; see budgets.py
 
 
 class AdviseIn(BaseModel):
@@ -116,6 +131,8 @@ class ProjectAdd(BaseModel):
 class Retry(BaseModel):
     spec: str | None = None
     acceptance: str | None = None
+    budget: dict[str, Any] | None = None  # a new budget for the run that starts again
+    by: str | None = None
 
 
 class SessionAdd(BaseModel):
@@ -134,6 +151,7 @@ class SessionAdd(BaseModel):
     issue: str | None = None
     specialist: str | None = None
     approved: bool = False  # set by the hub itself when you approved a security-testing run an agent asked for
+    budget: dict[str, Any] | None = None  # {turns, tokens} for this run; see budgets.py
 
 
 class LeadIn(BaseModel):
@@ -164,16 +182,27 @@ class SessionSend(BaseModel):
     enter: bool = True
     screen: bool = False
     lines: int = 40
+    by: str | None = None  # who sends it, when that is an agent (the lead, the chat agent); you when unset
+
+
+class SessionBudget(BaseModel):
+    turns: int | None = None       # a new limit; 0 takes the limit away
+    tokens: int | None = None
+    add_turns: int | None = None   # that many more than it has used so far
+    add_tokens: int | None = None
+    resume: bool = False           # tell the agent to carry on from where it was stopped
 
 
 class SessionAnswer(BaseModel):
     choice: str
     text: str | None = None
+    by: str | None = None
 
 
 class SessionContinue(BaseModel):
     agent: str = "claude_code"
     permission_mode: str | None = None
+    by: str | None = None
 
 
 class SessionEvent(BaseModel):
@@ -192,6 +221,7 @@ class SessionEvent(BaseModel):
     question: str | None = None
     exit_code: int | None = None
     can_decide: bool = False
+    tokens: int | None = None  # with kind "usage": tokens the model read and wrote since the last report
 
 
 class CommandDone(BaseModel):
@@ -241,6 +271,18 @@ def _specialist(name: str | None, project: str | None = None, headless: bool = F
     return str(found["id"])
 
 
+def _budget_in(v: Any, origin: str | None) -> str | None:
+    """The budget asked for with one run, as it is stored on the task. One an agent gives can only tighten what is
+    configured (budgets.resolve), so a lead can give a run less than the default and never more."""
+    try:
+        b = budgets.clean(v)
+    except budgets.BudgetError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    if not b:
+        return None
+    return json.dumps({**b, "tighten": True} if _is_agent(origin) else b)
+
+
 def _is_agent(origin: str | None) -> bool:
     """Whether a request came from an agent (the lead, the chat agent, an agent at work) and not from you."""
     o = (origin or "").strip().lower()
@@ -270,9 +312,12 @@ def task_add(t: TaskAdd) -> dict[str, Any]:
         except tracker.NotFound as e:
             raise HTTPException(status_code=404, detail=str(e)) from e
     specialist = _specialist(t.specialist, t.project, headless=True)
+    budget = _budget_in(t.budget, t.origin)
     tid = db.task_insert(t.project, t.spec, t.acceptance, repo, t.base_ref, t.agent or None)
     if specialist:
         db.run("UPDATE tasks SET specialist = ? WHERE id = ?", specialist, tid)
+    if budget:
+        db.run("UPDATE tasks SET budget = ? WHERE id = ?", budget, tid)
     first = (t.spec.strip().splitlines() or [""])[0][:120]
     by = f" by {t.origin}" if t.origin else ""
     pref = f" (prefer {t.agent})" if t.agent else ""
@@ -341,11 +386,9 @@ def _hub_lanes(busy: dict[str, int], now: float) -> list[dict[str, Any]]:
     """The lanes the hub runs itself (`[workers.prime_agent]`, `[workers.local_direct]` in config.toml). They never
     register like a worker's agents do, so GET /agents builds their rows here: one lane each, configured in a file
     on the hub rather than in a worker.toml, hence `local: true` and no capacity control."""
-    import socket
-
     from ..workers import local_direct, prime_agent
     cfg = load_current()
-    host = socket.gethostname()
+    host = machine.name()
     rows: list[dict[str, Any]] = []
     prime = (cfg.raw.get("workers") or {}).get("prime_agent") or {}
     if prime.get("enabled") is True or prime_agent.available_cached():
@@ -463,9 +506,33 @@ def _claimed(agent_id: str, t: Any, cfg: Any) -> dict[str, Any]:
                               + (f" with skills {', '.join(specialist['skills'])}" if specialist["skills"] else ""))
         except Exception as e:
             db.log_append(t["id"], "daemon", f"specialist {t['specialist']} could not be loaded: {e}")
+    budget = _run_budget(agent_id, t)
     return {"task": dict(t), "attempt_id": aid, "classification": dict(cls) if cls else None, "specialist": specialist,
+            "budget": budget,
             "handoff": handoff, "ruleset": rs, "hub_ssh": cfg.get("daemon.hub_ssh") or cfg.get("daemon.spark_ssh", ""),
             "spark_ssh": cfg.get("daemon.hub_ssh") or cfg.get("daemon.spark_ssh", "")}
+
+
+def _run_budget(agent_id: str, t: Any) -> dict[str, Any] | None:
+    """The budget of the run that was just claimed. A session keeps it (and what it has used) in its record; a lead,
+    a chat agent and a shell have none."""
+    keys = t.keys()
+    s = sessions.get(t["id"]) if t["kind"] == "session" else None
+    if s is not None and (s.get("lead") or s.get("role") in sessions.SIDE):
+        return None
+    try:
+        b = budgets.resolve(load_current(), t["project"], agent_id, t["specialist"] if "specialist" in keys else None,
+                            explicit=t["budget"] if "budget" in keys else None)
+    except Exception as e:
+        db.log_append(t["id"], "daemon", f"budget could not be worked out: {e}")
+        return None
+    if s is not None:
+        # a reopened session keeps the turns and tokens it has used, and so may start at its limit
+        sessions.update(t["id"], budget=b, over_budget=budgets.over(b, int(s.get("turns", 0)), int(s.get("tokens", 0))))
+    if b:
+        where = ", ".join(sorted({f"{k} from {v}" for k, v in (b.get("from") or {}).items()}))
+        db.log_append(t["id"], "daemon", f"budget: {budgets.say(b)} ({where})")
+    return b
 
 
 @app.post("/complete", dependencies=[Depends(_auth)])
@@ -495,6 +562,13 @@ def complete(c: Complete) -> dict[str, Any]:
         db.task_set_state(c.task_id, "done", claimed_by=None, lease_expires=None)
         db.log_append(c.task_id, "daemon", "done — lead session finished")
         return {"ok": True, "verified": False, "state": "done"}
+    if c.outcome == "budget":
+        # stopped at its budget: trying again would spend the same again, so this one is not retried
+        why = (c.log or "").strip().splitlines()[0][:300] if (c.log or "").strip() else "reached its budget"
+        db.attempt_finish(c.attempt_id, "budget", verifier_log=c.log, tokens_in=c.tokens_in, tokens_out=c.tokens_out, branch=c.branch)
+        db.log_append(c.task_id, "daemon", f"stopped: {agent} {why}. Not retried: retry it with a larger budget, or split the work.")
+        db.task_set_state(c.task_id, "failed", claimed_by=None, lease_expires=None)
+        return {"ok": True, "verified": False, "state": "failed", "budget": True}
     if c.outcome != "pass" or not c.branch:
         db.attempt_finish(c.attempt_id, "error" if c.outcome == "error" else "fail",
                           verifier_log=c.log, tokens_in=c.tokens_in, tokens_out=c.tokens_out, branch=c.branch)
@@ -557,6 +631,7 @@ class ProjectSettings(BaseModel):
     ruleset_intensity: str | None = None     # "standard" | "strict"
     profile: str | None = None               # the profile the project runs on; "" for none; fixed once the project has a task
     lanes: dict[str, int] | None = None      # per-project lane counts for the profile's coders, by agent id; {} clears them
+    budget: dict[str, Any] | None = None     # {turns, tokens} for each run of the project; {} clears it
 
 
 @app.get("/projects/{name}/settings", dependencies=[Depends(_auth)])
@@ -569,7 +644,8 @@ def project_settings_get(name: str) -> dict[str, Any]:
     n = profiles.task_count(name)
     return {"name": name, "agents": list(p.get("agents") or []), "ruleset": rs["name"], "ruleset_intensity": rs["intensity"],
             "ruleset_set": "ruleset" in p or "ruleset_intensity" in p,
-            "profile": p.get("profile") or None, "lanes": dict(p.get("lanes") or {}), "started": n > 0, "task_count": n}
+            "profile": p.get("profile") or None, "lanes": dict(p.get("lanes") or {}), "started": n > 0, "task_count": n,
+            "budget": budgets.quiet(p.get("budget")), "budget_default": budgets.quiet(cfg.raw.get("budget"))}
 
 
 @app.post("/projects/{name}/settings", dependencies=[Depends(_auth)])
@@ -624,6 +700,11 @@ def project_settings_set(name: str, body: ProjectSettings) -> dict[str, Any]:
         if body.ruleset_intensity not in ("standard", "strict"):
             raise HTTPException(status_code=400, detail="ruleset_intensity must be standard or strict")
         updates["ruleset_intensity"] = body.ruleset_intensity
+    if body.budget is not None:
+        try:
+            updates["budget"] = budgets.clean(body.budget)
+        except budgets.BudgetError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
     if updates:
         tomledit.update_section(config_path(), f"projects.{name}", updates)
         load.cache_clear()
@@ -1053,6 +1134,7 @@ class SettingsIn(BaseModel):
     chat_model: str | None = None            # "" for the harness's own default
     chat_effort: str | None = None
     chat: dict[str, Any] | None = None       # the chat agent's whole definition; replaces what is on file
+    budget: dict[str, Any] | None = None     # {turns, tokens} for every run that has no closer budget; {} clears it
 
 
 @app.get("/settings", dependencies=[Depends(_auth)])
@@ -1060,7 +1142,8 @@ def settings_get() -> dict[str, Any]:
     cfg = load_current()
     role = profiles.chat_role(cfg)
     efforts = (profiles.known_harnesses(cfg).get(role["adapter"]) or {}).get("efforts") or []
-    return {"default_profile": profiles.default_profile(cfg), "chat": role, "chat_efforts": list(efforts)}
+    return {"default_profile": profiles.default_profile(cfg), "chat": role, "chat_efforts": list(efforts),
+            "budget": budgets.quiet(cfg.raw.get("budget"))}
 
 
 @app.post("/settings", dependencies=[Depends(_auth)])
@@ -1074,6 +1157,11 @@ def settings_set(b: SettingsIn) -> dict[str, Any]:
         if name and name not in profiles.listing(cfg):
             raise HTTPException(status_code=400, detail=f"no profile named {name}")
         tomledit.update_section(config_path(), "defaults", {"profile": name})
+    if b.budget is not None:
+        try:
+            tomledit.write_section(config_path(), "budget", budgets.clean(b.budget))
+        except budgets.BudgetError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
     if b.chat is not None:
         try:
             role = profiles._role(b.chat, "chat", cfg, chat=True)
@@ -1267,6 +1355,7 @@ def session_add(sa: SessionAdd) -> dict[str, Any]:
                 raise HTTPException(status_code=400, detail=f"{specialist} runs on Claude Code, Codex or an ACP agent; {agent} is {harness}")
             scope = catalog.scope(pcfg, sa.project)
             mode = "ask"
+    budget = _budget_in(sa.budget, sa.origin)
     ids = []
     for i in range(max(1, min(sa.count, 12))):
         name = sa.name if (sa.name and sa.count == 1) else None
@@ -1274,6 +1363,8 @@ def session_add(sa: SessionAdd) -> dict[str, Any]:
                               lead=sa.lead, origin=sa.origin, persistent=sa.persistent and sa.lead, specialist=specialist, scope=scope)
         if specialist:
             db.run("UPDATE tasks SET specialist = ? WHERE id = ?", specialist, tid)
+        if budget and not sa.lead:
+            db.run("UPDATE tasks SET budget = ? WHERE id = ?", budget, tid)
         if not sa.lead:
             _attach(tid, sa.issue if i == 0 else None, sa.origin)
         ids.append(tid)
@@ -1415,12 +1506,65 @@ def _live_session(tid: str) -> dict[str, Any]:
     return s
 
 
+def _yours_when_over(s: dict[str, Any], by: str | None) -> None:
+    """A session at its budget is continued by you and nobody else."""
+    if s.get("over_budget") and by and _is_agent(by):
+        raise HTTPException(status_code=409, detail=f"this session has {s['over_budget']}; only the human can give it more or send it on. "
+                                                    "Tell them, and carry on with other work.")
+
+
+def _over_attention(why: str, budget: dict[str, Any] | None, turns: int, tokens: int, interrupted: bool = False) -> dict[str, Any]:
+    part, limit = budgets.reached(budget, turns, tokens) or ("turns", 0)
+    return {"kind": "budget", "summary": f"It has {why}. Give it more, or finish it.", "part": part, "limit": limit,
+            "interrupted": interrupted, "since": db.now()}
+
+
+@app.post("/sessions/{tid}/budget", dependencies=[Depends(_auth)])
+def session_budget(tid: str, body: SessionBudget) -> dict[str, Any]:
+    """Give a session a new budget: a limit (`turns`, `tokens`; 0 takes one away) or more than it has used so far
+    (`add_turns`, `add_tokens`). Yours to do: no agent has a tool for it."""
+    s = _live_session(tid)
+    if s.get("lead") or s.get("role") in sessions.SIDE:
+        raise HTTPException(status_code=400, detail="a lead, a chat agent and a shell have no budget")
+    b = {k: v for k, v in (s.get("budget") or {}).items() if k in budgets.KEYS}
+    used = {"turns": int(s.get("turns", 0)), "tokens": int(s.get("tokens", 0))}
+    for k in budgets.KEYS:
+        new, add = getattr(body, k), getattr(body, "add_" + k)
+        if add:
+            b[k] = max(int(b.get(k) or 0), used[k]) + int(add)
+        elif new is not None:
+            if int(new) <= 0:
+                b.pop(k, None)
+            else:
+                b[k] = int(new)
+    try:
+        b = budgets.clean(b) or {}
+    except budgets.BudgetError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    if b:
+        b["from"] = {k: "you" for k in b}
+    why = budgets.over(b, used["turns"], used["tokens"])
+    fields: dict[str, Any] = {"budget": b or None, "over_budget": why}
+    att = s.get("attention") or {}
+    if att.get("kind") == "budget":
+        fields["attention"] = _over_attention(why, b, used["turns"], used["tokens"], bool(att.get("interrupted"))) if why else \
+            {"kind": "input", "summary": "has more budget and is waiting for you", "since": db.now()}
+    db.log_append(tid, "daemon", f"you set its budget to {budgets.say(b)}" + (f"; it has still {why}" if why else ""))
+    cid = None
+    if body.resume and not why:
+        cid = sessions.enqueue_command(tid, "send", {"text": "Your budget was raised. Carry on from where you stopped.", "enter": True}, s.get("host"))
+        fields.update(attention=None, turn="working")
+    sessions.update(tid, **fields)
+    return {"ok": True, "budget": b or None, "over_budget": why, "command_id": cid}
+
+
 @app.post("/sessions/{tid}/send", dependencies=[Depends(_auth)])
 def session_send(tid: str, body: SessionSend) -> dict[str, Any]:
     s = _live_session(tid)
     if body.screen:
         cid = sessions.enqueue_command(tid, "screen", {"lines": body.lines}, s.get("host"))
         return {"ok": True, "command_id": cid}
+    _yours_when_over(s, body.by)
     if body.keys:
         cid = sessions.enqueue_command(tid, "keys", {"keys": body.keys}, s.get("host"))
         db.log_append(tid, "daemon", f"you sent keys: {' '.join(body.keys)}")
@@ -1438,6 +1582,7 @@ def session_send(tid: str, body: SessionSend) -> dict[str, Any]:
 @app.post("/sessions/{tid}/answer", dependencies=[Depends(_auth)])
 def session_answer(tid: str, body: SessionAnswer) -> dict[str, Any]:
     s = _live_session(tid)
+    _yours_when_over(s, body.by)
     att = s.get("attention") or {}
     agent = _adapter_of(s.get("agent") or "claude_code", s)
     cfg = load()
@@ -1490,6 +1635,7 @@ def session_continue(tid: str, body: SessionContinue) -> dict[str, Any]:
         raise HTTPException(status_code=409, detail=f"session is {t['state']}")
     if body.permission_mode and body.permission_mode not in sessions.PERMISSION_MODES:
         raise HTTPException(status_code=400, detail=f"permission_mode must be one of {sessions.PERMISSION_MODES}")
+    _yours_when_over(s, body.by)
     alive_hosts = {a["host"] for a in db.agents_alive()}
     if t["state"] in ("claimed", "running") and s.get("host") in alive_hosts and s.get("tmux"):
         sessions.update(tid, pending_continue={"agent": body.agent, "permission_mode": body.permission_mode},
@@ -1529,6 +1675,7 @@ def session_event(tid: str, ev: SessionEvent) -> dict[str, Any]:
     if s is None:
         raise HTTPException(status_code=404, detail="no such session")
     agent = s.get("agent") or "agent"
+    budgeted = None if (s.get("lead") or s.get("role") in sessions.SIDE) else (s.get("budget") or None)
     fields: dict[str, Any] = {}
     for k in ("host", "tmux", "claude_session_id", "transcript_path"):
         v = getattr(ev, k)
@@ -1544,16 +1691,35 @@ def session_event(tid: str, ev: SessionEvent) -> dict[str, Any]:
         fields["turn"] = turn
         if turn == "idle":
             fields["turns"] = int(s.get("turns", 0)) + 1
+            why = None if budgeted is None else budgets.over(budgeted, fields["turns"], int(s.get("tokens", 0)))
             if s.get("role") in sessions.SIDE:  # a chat agent or a shell at its prompt is not something that needs you
                 fields["attention"] = None
+            elif why:
+                fields["attention"] = _over_attention(why, budgeted, fields["turns"], int(s.get("tokens", 0)))
+                if not s.get("over_budget"):
+                    db.log_append(tid, "daemon", f"budget: it has {why}. Nothing more is approved or sent on for you until you give it more.")
+                fields["over_budget"] = why
             else:
                 fields["attention"] = {"kind": "input", "summary": ev.summary or "finished its turn and is waiting for you",
                                        "since": db.now()}
                 db.log_append(tid, f"{agent}:status", "turn finished — waiting for your input")
         elif turn == "working":
-            if (s.get("attention") or {}).get("kind") in ("input",):
+            if (s.get("attention") or {}).get("kind") in ("input", "budget"):
                 fields["attention"] = None
         fields["unread"] = int(s.get("unread", 0)) + 1
+    elif ev.kind == "usage":
+        # what the model read and wrote since the worker's last report (Claude Code sessions; see budgets.py)
+        fields["tokens"] = int(s.get("tokens", 0)) + max(0, int(ev.tokens or 0))
+        why = None if budgeted is None else budgets.over(budgeted, int(s.get("turns", 0)), fields["tokens"])
+        if why and not s.get("over_budget"):
+            fields["over_budget"] = why
+            db.log_append(tid, "daemon", f"budget: it has {why}. Nothing more is approved or sent on for you until you give it more.")
+            if (s.get("attention") or {}).get("kind") not in ("permission", "question"):
+                working = (s.get("turn") or "") == "working"
+                if working:  # stop the turn it is in, the way you would: Escape
+                    sessions.enqueue_command(tid, "keys", {"keys": ["Escape"]}, s.get("host"))
+                    fields["turn"] = "waiting"
+                fields["attention"] = _over_attention(why, budgeted, int(s.get("turns", 0)), fields["tokens"], interrupted=working)
     elif ev.kind == "permission":
         summary = ev.summary or sessions.summarize_command(ev.tool or "tool", ev.tool_input)
         cmd = ""
@@ -1573,7 +1739,7 @@ def session_event(tid: str, ev: SessionEvent) -> dict[str, Any]:
             fields["turn"] = "working"
             decision = {"decision": "deny", "message": msg, "risk": "high"}
             db.log_append(tid, "daemon", f"refused (outside the declared targets: {', '.join(outside)}): {summary}"[:400])
-        elif sessions.auto_approve_allowed(agent, s.get("permission_mode", "auto"), risk):
+        elif not s.get("over_budget") and sessions.auto_approve_allowed(agent, s.get("permission_mode", "auto"), risk):
             if not ev.can_decide:
                 cli = _adapter_of(agent, s)
                 keys = sessions.keys_for(cli, "approve", load().get(f"sessions.keys.{cli}") or {})
@@ -1756,6 +1922,8 @@ def retry(tid: str, r: Retry) -> dict[str, Any]:
     if t["worktree"]:
         worktree.remove(tid, t["repo_path"])
     db.run("UPDATE tasks SET attempts = 0, max_attempts = ?, worktree = NULL WHERE id = ?", t["max_attempts"], tid)
+    if r.budget is not None:
+        db.run("UPDATE tasks SET budget = ? WHERE id = ?", _budget_in(r.budget, r.by), tid)
     db.flags_clear(tid)
     if t["kind"] == "session":
         s = sessions.get(tid) or {}

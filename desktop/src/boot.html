@@ -63,7 +63,7 @@
       </div>
       <label for="port">App port</label>
       <input id="port" type="number" min="1024" max="65535">
-      <label for="shell">Shell (advanced; blank = bash -lc)</label>
+      <label for="shell">Shell (advanced; blank = bash -lc, with the PATH of your own shell)</label>
       <input id="shell" placeholder="bash -lc">
       <label class="check"><input type="checkbox" id="keepRunning"> keep the swarm running when I close the app</label>
       <label class="check"><input type="checkbox" id="openAtLogin"> open Hiveswarm when I sign in</label>
@@ -71,7 +71,7 @@
     </div>
     <div class="card">
       <h2>What this does</h2>
-      <div style="color: var(--muted); font-size: 12.5px">On first run it installs the Hiveswarm engine into <code>~/.hiveswarm/venv</code> (inside WSL on Windows), writes a config with a demo project, and starts the decide service, the daemon, a worker and the app. After that, opening Hiveswarm is enough: the engine starts with it.</div>
+      <div style="color: var(--muted); font-size: 12.5px">On first run it installs the Hiveswarm engine into <code>~/.hiveswarm/venv</code> (inside WSL on Windows), writes a config with a demo project, and starts the decide service, the daemon, a worker and the app. After that, opening Hiveswarm is enough: the engine starts with it. The engine needs <code>git</code> and <code>tmux</code> on that side: <code>sudo apt install -y git tmux</code> in WSL or on Linux, <code>xcode-select --install</code> and <code>brew install tmux</code> on a Mac.</div>
     </div>
   </aside>
 </main>

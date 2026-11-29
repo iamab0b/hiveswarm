@@ -91,6 +91,16 @@ def _guess_roles(name: str, description: str) -> list[str]:
     return [r for r, words in _ROLE_WORDS.items() if any(w in text for w in words)][:3]
 
 
+def summarise(description: str, limit: int = 110) -> str:
+    """One line for a list: the first sentence of a description, cut at a word when it is still too long."""
+    text = " ".join((description or "").split())
+    first = re.split(r"(?<=[.!?])\s+", text, maxsplit=1)[0] if text else ""
+    if len(first) <= limit:
+        return first
+    cut = first[:limit].rsplit(" ", 1)[0].rstrip(",;:—-")
+    return cut + "…"
+
+
 def _read_pack(path: Path, builtin: bool) -> dict[str, Any] | None:
     if not path.is_dir() or not (path / "agents").is_dir():
         return None
@@ -118,7 +128,8 @@ def _read_pack(path: Path, builtin: bool) -> dict[str, Any] | None:
         if isinstance(tools, str):
             tools = [t.strip() for t in tools.split(",") if t.strip()]
         specs.append({"id": f"{name}/{sname}", "name": sname, "pack": name, "title": str(extra.get("title") or sname.replace("-", " ").capitalize()),
-                      "description": desc[:600], "roles": [str(r) for r in (extra.get("roles") or _guess_roles(sname, desc))],
+                      "description": desc[:600], "summary": " ".join(str(extra.get("summary") or "").split())[:160] or summarise(desc),
+                      "roles": [str(r) for r in (extra.get("roles") or _guess_roles(sname, desc))],
                       "skills": skills, "tools": tools or [],
                       "suggested": {k: extra[k] for k in ("harness", "model", "effort") if extra.get(k)} or
                                    ({"model": front["model"]} if front.get("model") else {}),
@@ -127,7 +138,13 @@ def _read_pack(path: Path, builtin: bool) -> dict[str, Any] | None:
     return {"name": name, "title": str(meta.get("title") or name.replace("-", " ").capitalize()), "description": str(meta.get("description") or "").strip(),
             "source": meta.get("source"), "license": meta.get("license"), "revision": meta.get("revision"), "notice": meta.get("notice"),
             "builtin": builtin, "scoped": bool(meta.get("scoped")), "error": meta.get("error"), "path": str(path),
-            "specialists": specs, "skills": have_skills}
+            "budget": _budget(meta.get("budget")), "specialists": specs, "skills": have_skills}
+
+
+def _budget(v: Any) -> dict[str, int] | None:
+    """A pack's `[budget]`: what each run of one of its specialists may use (budgets.py)."""
+    from .. import budgets
+    return budgets.quiet(v) or None
 
 
 def enabled(cfg: Config | None = None) -> list[str]:
@@ -135,9 +152,18 @@ def enabled(cfg: Config | None = None) -> list[str]:
     return [str(p) for p in ((cfg.raw.get("catalog") or {}).get("packs") or [])]
 
 
+def chosen(cfg: Config | None = None) -> dict[str, list[str]]:
+    """Packs of which only some specialists are on: `[catalog.only] core = ["planner", "code-reviewer"]`. A pack that
+    is not listed here has all of its specialists on when the pack is."""
+    cfg = cfg or load_current()
+    only = (cfg.raw.get("catalog") or {}).get("only") or {}
+    return {str(k): [str(x) for x in v] for k, v in only.items() if isinstance(v, list)}
+
+
 def packs(cfg: Config | None = None) -> list[dict[str, Any]]:
-    """Every pack there is, shipped ones first, each saying whether it is on."""
+    """Every pack there is, shipped ones first, each saying whether it is on and which of its specialists are."""
     on = set(enabled(cfg))
+    only = chosen(cfg)
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
     for base, builtin in ((BUILTIN, True), (imported_dir(), False)):
@@ -149,6 +175,12 @@ def packs(cfg: Config | None = None) -> list[dict[str, Any]]:
             pack = _read_pack(p, builtin)
             if pack:
                 pack["enabled"] = pack["name"] in on
+                names = {s["name"] for s in pack["specialists"]}
+                pick = [n for n in only.get(pack["name"], []) if n in names] if pack["name"] in only else None
+                pack["only"] = pick if pick and len(pick) < len(names) else None
+                for s in pack["specialists"]:
+                    s["enabled"] = pack["enabled"] and (pack["only"] is None or s["name"] in pack["only"])
+                pack["on"] = sum(1 for s in pack["specialists"] if s["enabled"])
                 out.append(pack)
                 seen.add(p.name)
     return out
@@ -161,11 +193,14 @@ def specialists(cfg: Config | None = None, role: str | None = None, q: str | Non
         if only_enabled and not pack["enabled"]:
             continue
         for s in pack["specialists"]:
+            if only_enabled and not s["enabled"]:
+                continue
             if role and role not in s["roles"]:
                 continue
             if ql and ql not in f"{s['id']} {s['title']} {s['description']}".lower():
                 continue
-            out.append({**{k: v for k, v in s.items() if k != "path"}, "enabled": pack["enabled"], "scoped": pack["scoped"], "pack_title": pack["title"]})
+            out.append({**{k: v for k, v in s.items() if k != "path"}, "scoped": pack["scoped"], "pack_title": pack["title"], "pack_enabled": pack["enabled"],
+                        "budget": pack.get("budget")})
     out.sort(key=lambda s: (not s["enabled"], s["pack"], s["name"]))
     return out
 
@@ -179,7 +214,7 @@ def find(name: str, cfg: Config | None = None) -> dict[str, Any] | None:
     for pack in packs(cfg):
         for s in pack["specialists"]:
             if s["id"] == name or s["name"] == name:
-                hits.append({**s, "enabled": pack["enabled"], "scoped": pack["scoped"], "pack_path": pack["path"]})
+                hits.append({**s, "scoped": pack["scoped"], "pack_path": pack["path"], "pack_enabled": pack["enabled"]})
     pick = hits if "/" in name else ([h for h in hits if h["enabled"]] or hits)
     return pick[0] if pick else None
 
@@ -244,8 +279,10 @@ def usable(name: str, project: str | None = None, cfg: Config | None = None) -> 
     spec = find(name, cfg)
     if spec is None:
         raise CatalogError(f"no specialist named {name}")
-    if not spec["enabled"]:
+    if not spec["pack_enabled"]:
         raise CatalogError(f"{spec['id']} is in the {spec['pack']} pack, which is not turned on (Control → Catalog)")
+    if not spec["enabled"]:
+        raise CatalogError(f"{spec['id']} is switched off in the {spec['pack']} pack (Control → Catalog → choose which specialists are on)")
     if spec["scoped"] and project and not scope(cfg, project):
         raise CatalogError(f"{spec['id']} tests a running system and {project} declares no targets; "
                            "set them under the project's settings (security targets) first")
@@ -254,11 +291,33 @@ def usable(name: str, project: str | None = None, cfg: Config | None = None) -> 
 
 # ── turning packs on, importing, removing ─────────────────────────────────
 
-def set_enabled(name: str, on: bool) -> list[str]:
-    if name not in {p["name"] for p in packs()}:
+def set_enabled(name: str, on: bool, only: list[str] | None = None) -> list[str]:
+    """Turn a pack on or off. `only` names the specialists that are on (all of them when it is left out or names
+    every one). The choice is kept when the pack is turned off, so turning it on again brings it back."""
+    pack = next((p for p in packs() if p["name"] == name), None)
+    if pack is None:
         raise CatalogError(f"no pack named {name}")
-    cur = [p for p in enabled() if p != name] + ([name] if on else [])
-    tomledit.update_section(config_path(), "catalog", {"packs": cur})
+    cfg = load_current()
+    picks = chosen(cfg)
+    if only is not None:
+        names = [s["name"] for s in pack["specialists"]]
+        want = [str(x).split("/")[-1].strip() for x in only if str(x).strip()]
+        unknown = sorted(set(want) - set(names))
+        if unknown:
+            raise CatalogError(f"{name} has no specialist named {', '.join(unknown)}")
+        if on and not want:
+            raise CatalogError("choose at least one specialist, or turn the pack off")
+        keep = [n for n in names if n in want]
+        if keep and len(keep) < len(names):
+            picks[name] = keep
+        else:
+            picks.pop(name, None)
+    cur = [p for p in enabled(cfg) if p != name] + ([name] if on else [])
+    table: dict[str, Any] = {k: v for k, v in (cfg.raw.get("catalog") or {}).items() if k not in ("packs", "only")}
+    table["packs"] = cur
+    if picks:
+        table["only"] = picks
+    tomledit.write_section(config_path(), "catalog", table)
     load.cache_clear()
     return cur
 
@@ -335,8 +394,8 @@ def remove_pack(name: str) -> None:
     dest = imported_dir() / name
     if not NAME_RE.fullmatch(name or "") or not dest.is_dir():
         raise CatalogError(f"no imported pack named {name}")
-    if name in enabled():
-        set_enabled(name, False)
+    if name in enabled() or name in chosen():
+        set_enabled(name, False, [s["name"] for p in packs() if p["name"] == name for s in p["specialists"]])
     shutil.rmtree(dest, ignore_errors=True)
 
 
@@ -542,7 +601,7 @@ def staffing_ask(project: str, role: str, need: str = "", asked_by: str | None =
     if open_:
         return {"status": "asked", "request_id": open_["id"], "project": project, "role": role,
                 "note": "already asked; the human has not answered yet. Carry on with other work."}
-    cands = {"specialists": [{"id": s["id"], "title": s["title"], "description": s["description"][:240], "enabled": s["enabled"], "pack": s["pack"],
+    cands = {"specialists": [{"id": s["id"], "title": s["title"], "summary": s["summary"], "description": s["description"][:240], "enabled": s["enabled"], "pack": s["pack"],
                               "scoped": s["scoped"], "suggested": s.get("suggested") or {}}
                              for s in specialists(cfg, role=role)][:12],
              "agents": _agents_for(cfg, project)}
@@ -598,7 +657,10 @@ def staffing_answer(rid: str, kind: str, specialist: str | None = None, agent: s
         if spec is None:
             raise CatalogError(f"no specialist named {specialist}")
         if not spec["enabled"]:
-            set_enabled(spec["pack"], True)
+            # choosing a specialist turns it on, and no more of its pack than that
+            pack = next(p for p in packs() if p["name"] == spec["pack"])
+            already = pack["only"] if pack["enabled"] else (chosen().get(pack["name"]) or [])
+            set_enabled(pack["name"], True, sorted({*(already or []), spec["name"]}))
         choice = f"specialist:{spec['id']}" + (f"@{agent}" if agent else "")
     elif kind == "agent":
         if not agent:

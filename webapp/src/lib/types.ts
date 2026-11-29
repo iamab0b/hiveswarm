@@ -2,7 +2,10 @@ export type TaskState =
   | "pending" | "classifying" | "classified" | "assigned" | "claimed" | "running" | "verifying"
   | "done" | "failed" | "blocked" | "abandoned";
 
-export type AttentionKind = "permission" | "question" | "input" | "usage_limit" | "handoff" | "failed" | "directive" | "stalled" | "untested";
+export type AttentionKind = "permission" | "question" | "input" | "usage_limit" | "budget" | "handoff" | "failed" | "directive" | "stalled" | "untested";
+
+/** How many turns and tokens a run may use; `from` says where each part was set. */
+export interface Budget { turns?: number; tokens?: number; from?: Record<string, string> }
 
 export interface Attention {
   kind: AttentionKind;
@@ -12,6 +15,10 @@ export interface Attention {
   risk?: string;
   since?: number;
   ref?: string;
+  /** kind "budget": which part ran out, its limit, and whether the turn it was in was stopped */
+  part?: "turns" | "tokens";
+  limit?: number;
+  interrupted?: boolean;
 }
 
 export interface TaskFlag {
@@ -51,6 +58,11 @@ export interface SessionInfo {
   transcript_path?: string | null;
   unread?: number;
   turns?: number;
+  /** tokens the model read and wrote so far (Claude Code sessions) */
+  tokens?: number;
+  budget?: Budget | null;
+  /** set while it is at its budget: nothing is approved or sent on for you */
+  over_budget?: string | null;
   asks?: number;
   auto_approved?: number;
   lead?: boolean;
@@ -89,6 +101,8 @@ export interface Task {
   lease_expires?: number | null;
   preferred_agent?: string | null;
   flags?: string | TaskFlag[] | null;
+  /** the budget asked for with this run, as JSON */
+  budget?: string | null;
 }
 
 export interface Attempt {
@@ -217,6 +231,8 @@ export interface ProjectSettings {
   lanes: Record<string, number>;
   started: boolean;
   task_count: number;
+  budget: Budget;
+  budget_default: Budget;
 }
 
 /** One role of a profile: what runs it. */
@@ -231,6 +247,8 @@ export interface ProfileRole {
   context?: number;
   permission_mode?: string;
   timeout?: number;
+  max_turns?: number;
+  max_tokens?: number;
   flags?: string[];
   env?: Record<string, string>;
   mcp_servers?: Record<string, { command: string; args?: string[]; env?: Record<string, string> }>;
@@ -269,6 +287,7 @@ export interface AppSettings {
   default_profile: string | null;
   chat: ProfileRole & { error?: string | null };
   chat_efforts: string[];
+  budget: Budget;
 }
 
 /** A chat agent's session as POST /chats/home and /chats/project/{name} return it. */

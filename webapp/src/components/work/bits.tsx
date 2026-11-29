@@ -3,7 +3,7 @@ import * as Menu from "@radix-ui/react-dropdown-menu";
 import { Check } from "lucide-react";
 import { useStore } from "@/lib/store";
 import { agentLabel, cn } from "@/lib/utils";
-import { PRIORITY_NAME, STATUS_NAME, labelHue, type Issue, type IssueStatus } from "@/lib/work";
+import { PRIORITY_NAME, STATUS_NAME, labelHue, type Issue, type IssueStatus, type Suggestion } from "@/lib/work";
 import { AgentDot } from "../bits";
 
 /** An issue's status as a small ring: dashed for what is not accepted or not planned, filling up as work goes on. */
@@ -140,4 +140,25 @@ export function typingNow(target: EventTarget | null): boolean {
   const el = target as HTMLElement | null;
   if (!el || !el.tagName) return false;
   return el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT" || el.isContentEditable || !!el.closest(".xterm") || !!el.closest("[role=dialog]") || !!el.closest("[role=menu]");
+}
+
+
+/** What a suggestion would do, in a few words: "accept as high · #bug", "duplicate of ORB-3", "decline". */
+export function suggestionText(s: Suggestion): string {
+  if (s.action === "duplicate") return `duplicate of ${s.duplicate_of}`;
+  if (s.action === "decline") return "decline";
+  return "accept" + (s.priority ? ` as ${PRIORITY_NAME[s.priority].toLowerCase()}` : "") + (s.labels?.length ? ` · ${s.labels.map((l) => `#${l}`).join(" ")}` : "");
+}
+
+/** The first pass over an issue in triage: who suggested what and why, and the issues it reads like. */
+export function SuggestionLine({ s, className, full }: { s: Suggestion; className?: string; full?: boolean }) {
+  const who = s.by === "hiveswarm" ? "a first look" : s.by === "you" ? "you" : agentLabel(s.by);
+  const others = (s.similar || []).filter((x) => x.key !== s.duplicate_of);
+  return (
+    <span className={cn("min-w-0 text-[11.5px] text-muted", !full && "block truncate", className)} data-suggestion={s.action} data-suggested-by={s.by}>
+      <span className="text-dim">{who} suggest{s.by === "you" ? "" : "s"} </span><span className="text-fg">{suggestionText(s)}</span>
+      {s.note ? <span className="text-muted"> · {s.note}</span> : null}
+      {full && others.length ? <span className="text-dim"> · close to {others.map((x) => x.key).join(", ")}</span> : null}
+    </span>
+  );
 }

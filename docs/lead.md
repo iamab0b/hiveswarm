@@ -44,10 +44,15 @@ For Claude Code: `claude mcp add hiveswarm -- hiveswarm-mcp`. `HIVESWARM_ORIGIN`
 | memory | `hm_recall`, `hm_remember` — what the swarm learned before, when `[memory]` is on ([memory.md](memory.md)) |
 | sessions | `hm_new_session`, `hm_sessions`, `hm_inbox`, `hm_send`, `hm_approve`, `hm_deny`, `hm_answer`, `hm_finish`, `hm_continue` |
 | standing orders | `hm_directive`, `hm_directives`, `hm_directive_clear`, `hm_clear_flag` |
-| tracker | `hm_issues`, `hm_issue`, `hm_issue_create`, `hm_issue_update`, `hm_comment`, `hm_link`, `hm_ready`, `hm_claim`, `hm_release`, `hm_delegate`, `hm_triage_list`, `hm_triage`, `hm_reviews`, `hm_goals`, `hm_goal`, `hm_goal_create`, `hm_goal_update`, `hm_goal_post`, `hm_waves`, `hm_wave_create`, `hm_pages`, `hm_page`, `hm_page_write`, `hm_mail`, `hm_mail_read` ([work.md](work.md)) |
+| tracker | `hm_issues`, `hm_issue`, `hm_issue_create`, `hm_issue_update`, `hm_comment`, `hm_link`, `hm_ready`, `hm_claim`, `hm_release`, `hm_delegate`, `hm_triage_list`, `hm_triage`, `hm_triage_suggest`, `hm_reviews`, `hm_goals`, `hm_goal`, `hm_goal_create`, `hm_goal_update`, `hm_goal_post`, `hm_waves`, `hm_wave_create`, `hm_pages`, `hm_page`, `hm_page_write`, `hm_mail`, `hm_mail_read` ([work.md](work.md)) |
 | catalog | `hm_specialists`, `hm_staffing` ([catalog.md](catalog.md)) |
 
 A coder gets the same server for the length of its run in a **worker role**: the tracker's reading tools, `hm_issue_create`, `hm_issue_update`, `hm_comment`, `hm_link`, `hm_claim`, `hm_release`, `hm_page_write` and mail, signed with its own agent id. It cannot dispatch, merge or triage.
+
+Two things a lead does without being told, both from 0.5.1:
+
+- **The first pass over triage.** When new items land in its project's triage the lead gets one brief that lists them. It reads each, checks it against what is open and calls `hm_triage_suggest` (accept with a priority and labels, decline, or duplicate). You see the suggestion beside the issue; whether it is also carried out is the project's `triage.first_pass` setting ([work.md](work.md#the-first-pass)).
+- **Budgets.** `hm_add_tasks`, `hm_new_session` and `hm_delegate` take `budget: {"turns": 30, "tokens": 2000000}`. A lead can give a run less than what is configured, never more. A session that reaches its budget shows in `hm_wait` as attention kind `budget`, and `hm_send`, `hm_approve`, `hm_answer` and `hm_continue` are refused for it until you give it more ([budgets.md](budgets.md)).
 
 Every tool's docstring is its documentation; `hm_wait` is the one to read first — it blocks until a task finishes or something needs a human, reports `directive` and `stalled` flags once each, returns early with `briefs` when the chat agent has paused the project for a change of course, and carries new `mail`.
 

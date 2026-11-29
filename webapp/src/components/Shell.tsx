@@ -78,7 +78,7 @@ export function Shell() {
       if (project) (toastsOf.current[project] ||= []).push(n.id);
       const opts = { id: n.id, description: n.body + (project ? ` · ${keyOf(project)}` : ""), duration: 9000 };
       if (n.kind === "permission" || n.kind === "failed") toast.error(n.title, opts);
-      else if (n.kind === "question" || n.kind === "usage_limit") toast.warning(n.title, opts);
+      else if (n.kind === "question" || n.kind === "usage_limit" || n.kind === "budget") toast.warning(n.title, opts);
       else if (n.kind === "done") toast.success(n.title, opts);
       else toast(n.title, opts);
     }
@@ -112,7 +112,7 @@ export function Shell() {
         if (k.kind === "unread") {
           // the newest thing that asks for you, wherever it is
           const st = useStore.getState();
-          const loud = st.inbox.filter((it) => ["permission", "question", "usage_limit", "directive", "stalled"].includes(it.attention.kind))
+          const loud = st.inbox.filter((it) => ["permission", "question", "usage_limit", "budget", "directive", "stalled"].includes(it.attention.kind))
             .sort((a, b) => (b.attention.since || b.updated_at) - (a.attention.since || a.updated_at));
           const pick = loud[0] || st.inbox.slice().sort((a, b) => (b.attention.since || b.updated_at) - (a.attention.since || a.updated_at))[0];
           if (!pick) { toast("Nothing needs you"); return; }

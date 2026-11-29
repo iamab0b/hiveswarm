@@ -222,9 +222,12 @@ def text_of(content: Any) -> str:
 def open_session(c: Client, cwd: str, mcp_servers: list[dict[str, Any]] | None = None, resume: str | None = None,
                  writable: bool = True) -> tuple[str, dict[str, Any]]:
     """Initialize and open (or load) a session. Returns the session id and the setup result (config options, modes)."""
+    # an agent that npx or uvx runs is downloaded the first time it starts, which can take minutes on a slow line
+    fetched = os.path.basename(str(c.argv[0])) in ("npx", "uvx", "bunx", "pnpm", "uv")
     init = c.request("initialize", {"protocolVersion": PROTOCOL_VERSION,
                                     "clientCapabilities": {"fs": {"readTextFile": True, "writeTextFile": bool(writable)}, "terminal": False},
-                                    "clientInfo": {"name": "hiveswarm", "title": "Hiveswarm", "version": _version()}}, timeout=60) or {}
+                                    "clientInfo": {"name": "hiveswarm", "title": "Hiveswarm", "version": _version()}},
+                     timeout=300 if fetched else 60) or {}
     caps = init.get("agentCapabilities") or {}
     if resume and caps.get("loadSession"):
         try:

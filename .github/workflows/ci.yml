@@ -18,7 +18,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install ruff
-      - run: ruff check src tests examples
+      - run: ruff check src tests examples scripts
 
   test:
     runs-on: ubuntu-latest
@@ -37,6 +37,38 @@ jobs:
       - name: stack log on failure
         if: failure()
         run: find /tmp -name stack.log -exec tail -n 200 {} \; 2>/dev/null || true
+
+  # macOS is a supported platform from 0.5.1. This job is new and has not run on a Mac before it was added, so for
+  # now a failure in it is reported without failing the run: read it, fix it, and remove continue-on-error once it
+  # has been green for a few pushes.
+  test-macos:
+    runs-on: macos-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - run: brew install tmux
+      - run: pip install -e '.[dev]' build
+      - run: pytest -q -m "not e2e" --timeout 300
+      - name: stack log on failure
+        if: failure()
+        run: find "${TMPDIR:-/tmp}" /private/tmp -name stack.log -exec tail -n 200 {} \; 2>/dev/null || true
+      - run: python -m build --wheel
+        if: always()
+      - run: npm ci
+        if: always()
+        working-directory: desktop
+      - name: engine boots from the wheel on macOS (install, init, up, stop)
+        if: always()
+        run: HIVESWARM_WHEEL_DIR=$GITHUB_WORKSPACE/dist PATH=$GITHUB_WORKSPACE/tests/fakes:$PATH npm test
+        working-directory: desktop
 
   webapp:
     runs-on: ubuntu-latest

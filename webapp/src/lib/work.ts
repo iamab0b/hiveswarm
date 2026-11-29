@@ -36,10 +36,15 @@ export const YOU = "you";
 export interface IssueRef { id: string; key: string; title: string; status: IssueStatus; project: string }
 export interface IssueRun { id: string; kind: "task" | "session"; state: string; agent: string | null; specialist: string | null; created_at: number; updated_at: number; merged_at: number | null; attempts: number; outcome: string | null; branch: string | null; diff_stat: string | null; name: string | null; turn: string | null; attention: string | null; spec: string }
 export interface IssueEvent { id: string; issue_id: string; ts: number; actor: string | null; kind: string; body: string | null; data: Record<string, unknown> | null; key?: string; title?: string; project?: string }
+/** What the first pass over triage says should happen to an issue: the hub's own guess, or the lead's. */
+export interface Suggestion {
+  by: string; action: "accept" | "decline" | "duplicate"; priority: number | null; labels: string[]; duplicate_of: string | null;
+  similar: { key: string; title: string; score: number }[]; note: string; ts: number;
+}
 export interface Issue {
   id: string; project: string; number: number; key: string; title: string; description: string; status: IssueStatus; category: string;
   priority: number; labels: string[]; estimate: number | null; parent_id: string | null; goal_id: string | null; milestone: string | null;
-  wave_id: string | null; owner: string | null; delegate: string | null; specialist: string | null; acceptance: string | null;
+  wave_id: string | null; owner: string | null; delegate: string | null; specialist: string | null; acceptance: string | null; recap?: string | null; suggestion?: Suggestion | null;
   source: string | null; created_by: string | null; duplicate_of: string | null; snoozed_until: number | null; sort: number;
   claimed_by: string | null; subscribers: string[]; created_at: number; updated_at: number; started_at: number | null; completed_at: number | null;
   blocked: boolean; blocked_by: { key: string; title: string; status: IssueStatus }[]; blocks: number;
@@ -59,6 +64,11 @@ export interface Goal {
   progress: { total: number; done: number; started: number }; last_update: GoalUpdate | null;
   updates?: GoalUpdate[]; pages?: PageRow[]; issues?: Issue[];
 }
+/** A goal's history as steps: one point each time a count changed. */
+export interface GoalProgress {
+  goal: string; name: string; start: number; end: number; target: number | null; status: string;
+  points: { ts: number; scope: number; started: number; done: number }[]; now: { scope: number; started: number; done: number };
+}
 export interface Wave { id: string; project: string; number: number; name: string; starts_at: number; ends_at: number; closed_at: number | null; status: "active" | "upcoming" | "completed"; progress: { total: number; done: number; started: number; rolled?: number }; issues?: Issue[] }
 export interface PageRow { id: string; project: string; goal_id: string | null; title: string; updated_at: number; updated_by: string | null; created_by?: string | null }
 export interface Page extends PageRow { body: string }
@@ -72,11 +82,11 @@ export interface WorkMeta { projects: { name: string; prefix: string }[] }
 
 // ── catalog and staffing ─────────────────────────────────────────────────
 
-export interface Specialist { id: string; name: string; pack: string; title: string; description: string; roles: string[]; skills: string[]; tools?: string[]; suggested: Record<string, string>; acceptance?: string | null; enabled?: boolean; scoped?: boolean; card?: string; skill_files?: Record<string, string[]> }
-export interface Pack { name: string; title: string; description: string; source: string | null; license: string | null; revision: string | null; notice: string | null; builtin: boolean; scoped: boolean; enabled: boolean; error: string | null; specialists: Specialist[]; skills: string[] }
+export interface Specialist { id: string; name: string; pack: string; title: string; summary?: string; description: string; roles: string[]; skills: string[]; tools?: string[]; suggested: Record<string, string>; acceptance?: string | null; enabled?: boolean; scoped?: boolean; card?: string; skill_files?: Record<string, string[]>; budget?: { turns?: number; tokens?: number } | null }
+export interface Pack { name: string; title: string; only?: string[] | null; on?: number; description: string; source: string | null; license: string | null; revision: string | null; notice: string | null; builtin: boolean; scoped: boolean; enabled: boolean; error: string | null; specialists: Specialist[]; skills: string[]; budget?: { turns?: number; tokens?: number } | null }
 export interface StaffingRequest {
   id: string; project: string; role: string; need: string | null; asked_by: string | null; created_at: number; status: "asked" | "answered";
-  candidates: { specialists: { id: string; title: string; description: string; enabled: boolean; pack: string; scoped: boolean }[]; agents: { agent_id: string; harness: string; model: string | null; effort: string | null }[] };
+  candidates: { specialists: { id: string; title: string; summary?: string; description: string; enabled: boolean; pack: string; scoped: boolean }[]; agents: { agent_id: string; harness: string; model: string | null; effort: string | null }[] };
   answer: { kind: string; specialist?: string; agent?: string | null } | null;
 }
 
@@ -85,6 +95,15 @@ export interface StaffingRequest {
 export interface Endpoint { name: string; format: "openai" | "anthropic"; base_url: string; key_env?: string; models: Record<string, number>; note?: string; used_by: string[] }
 export interface HarnessSpec { kind: "cli" | "acp"; command?: string[]; headless?: string[]; interactive?: string[]; binary?: string; prompt?: string; models?: string[]; efforts?: string[]; env?: Record<string, string>; note?: string }
 export interface Harness { name: string; kind: "builtin" | "plugin" | "cli" | "acp"; binary?: string | null; efforts: string[]; effort: boolean; models: string[]; sessions: boolean; chat: boolean; declared?: boolean; headless?: boolean; error?: string; spec?: HarnessSpec | null; used_by?: string[]; installed?: boolean }
+/** An agent in the Agent Client Protocol registry, as this machine would install it. */
+export interface RegistryAgent {
+  id: string; name: string; version: string; description: string; license: string | null; license_url?: string | null; open: boolean;
+  repository?: string | null; website?: string | null; authors: string[]; ways: string[];
+  how: "binary" | "npx" | "uvx" | null; platform?: string | null; checksum: boolean | null; available: boolean; why_not: string | null;
+  harness: string | null; installed: { version: string; how: string; verified: boolean | null; at: number } | null; update: boolean;
+}
+export interface RegistryListing { ok: boolean; reason?: string; agents: RegistryAgent[]; host?: string; platform?: string; source?: string; fetched_at?: number; stale?: boolean; count?: number }
+export interface RegistryInstall { ok: boolean; reason?: string; installed?: boolean; name?: string; version?: string; how?: string; verified?: boolean | null; path?: string | null; note?: string; first_start?: string | null }
 /** One agent definition: what a profile's lead, a coder and the chat agent each are. */
 export interface Definition {
   adapter: string; model?: string | null; effort?: string | null; endpoint?: string; context?: number; permission_mode?: string; timeout?: number;
@@ -108,10 +127,14 @@ export const work = {
   comment: (key: string, body: string) => req<{ id: string }>("POST", `/issues/${encodeURIComponent(key)}/comment`, { body }),
   link: (key: string, to: string, kind: string, remove = false) => req<{ ok: boolean }>("POST", `/issues/${encodeURIComponent(key)}/link`, { to, kind, remove }),
   triage: (key: string, b: Q) => req<Issue>("POST", `/issues/${encodeURIComponent(key)}/triage`, b),
+  applySuggestion: (key: string) => req<Issue>("POST", `/issues/${encodeURIComponent(key)}/suggestion/apply`, {}),
+  triagePass: (project: string) => req<{ mode: string }>("GET", `/projects/${project}/triage_pass`).then((r) => r.mode),
+  setTriagePass: (project: string, mode: string) => req<{ mode: string }>("POST", `/projects/${project}/triage_pass`, { mode }).then((r) => r.mode),
   subscribe: (key: string, on: boolean) => req<{ subscribers: string[] }>("POST", `/issues/${encodeURIComponent(key)}/subscribe`, { on }),
   start: (key: string, b: Q) => req<{ ok: boolean; run?: string; kind?: string; needs_approval?: boolean; note?: string }>("POST", `/issues/${encodeURIComponent(key)}/start`, b),
   goals: (project?: string) => req<{ goals: Goal[] }>("GET", "/goals", undefined, { project }).then((r) => r.goals),
   goal: (id: string) => req<Goal>("GET", `/goals/${id}`),
+  goalProgress: (id: string) => req<GoalProgress>("GET", `/goals/${id}/progress`),
   createGoal: (b: Q) => req<Goal>("POST", "/goals", b),
   updateGoal: (id: string, b: Q) => req<Goal>("PATCH", `/goals/${id}`, b),
   postGoalUpdate: (id: string, body: string, health?: string) => req<Goal>("POST", `/goals/${id}/updates`, { body, health: health || null }),
@@ -144,7 +167,8 @@ export const catalogApi = {
   get: () => req<{ packs: Pack[]; enabled: string[]; roles: string[] }>("GET", "/catalog"),
   specialists: (p: Q = {}) => req<{ specialists: Specialist[] }>("GET", "/catalog/specialists", undefined, p).then((r) => r.specialists),
   specialist: (id: string, project?: string) => req<Specialist>("GET", `/catalog/specialists/${id}`, undefined, { project }),
-  toggle: (name: string, enabled: boolean) => req<{ enabled: string[] }>("POST", `/catalog/packs/${name}`, { enabled }),
+  /** Turn a pack on or off; `specialists` names the ones that are on (all of them when it is left out). */
+  toggle: (name: string, enabled: boolean, specialists?: string[]) => req<{ enabled: string[]; pack: Pack }>("POST", `/catalog/packs/${name}`, specialists ? { enabled, specialists } : { enabled }),
   importPack: (source: string, name?: string) => req<Pack>("POST", "/catalog/import", { source, name: name || null }),
   remove: (name: string) => req<{ ok: boolean }>("DELETE", `/catalog/packs/${name}`),
   staffing: (project?: string) => req<{ requests: StaffingRequest[] }>("GET", "/staffing", undefined, { project }).then((r) => r.requests),
@@ -163,6 +187,8 @@ export const connectApi = {
   harnesses: () => req<{ ok: boolean; harnesses: Harness[]; host?: string }>("GET", "/local/harnesses").then((r) => r.harnesses),
   saveHarness: (b: Q) => req<{ ok: boolean }>("POST", "/harnesses", b),
   removeHarness: (name: string) => req<{ ok: boolean }>("DELETE", `/harnesses/${name}`),
+  registry: (refresh = false) => req<RegistryListing>("GET", "/local/registry", undefined, refresh ? { refresh: "true" } : undefined),
+  registryInstall: (id: string, allow_unverified = false) => req<RegistryInstall>("POST", "/local/registry/install", { id, allow_unverified }),
   shell: (project: string | null, host: string | null) => req<{ id: string }>("POST", "/shells", { project, host }),
   closeShell: (id: string) => req<{ ok: boolean }>("POST", `/shells/${id}/close`),
 };
