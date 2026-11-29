@@ -22,6 +22,7 @@ Parser = Callable[[str], list[tuple[str, str]]]
 
 SANDBOX: list[str] = []
 HOOK_SETTINGS: Any = None
+MCP_CONFIG: Any = None  # set by the worker: task -> the --mcp-config JSON that gives a run the tracker tools
 
 _local = threading.local()
 
@@ -391,10 +392,37 @@ def _pump(stream: Any, kind: str, sink: list[str], emit: LogSink, parser: Parser
             pass
 
 
+_ctx = threading.local()
+
+
+def set_run_env(env: dict[str, str] | None) -> None:
+    """Environment the worker adds to every process this thread's adapter starts: the agent definition's `env` table
+    and its API endpoint (see harness.extra_env). Set around one adapter call; plugins get it without doing anything."""
+    _ctx.env = dict(env or {})
+
+
+def extra_flags(cfg: dict[str, Any]) -> list[str]:
+    """The `flags` an agent definition appends to its CLI's command line."""
+    f = cfg.get("flags")
+    return [str(x) for x in f] if isinstance(f, list) else []
+
+
+def codex_endpoint_args(cfg: dict[str, Any]) -> list[str]:
+    """Point Codex at an OpenAI-format endpoint with config overrides (its own `model_providers` table)."""
+    base = cfg.get("base_url")
+    if not base or (cfg.get("api_format") or "openai") != "openai":
+        return []
+    out = ["-c", 'model_provider="hiveswarm"', "-c", 'model_providers.hiveswarm.name="hiveswarm"',
+           "-c", f'model_providers.hiveswarm.base_url="{base}"']
+    if cfg.get("key_env"):
+        out += ["-c", f'model_providers.hiveswarm.env_key="{cfg["key_env"]}"']
+    return out
+
+
 def _run(cmd: list[str], cwd: str, env: dict[str, str] | None, timeout: int, stdin: str | None = None,
          emit: LogSink = None, parser: Parser | None = None, stderr_kind: str = "err",
          stderr_parser: Parser | None = None) -> dict[str, Any]:
-    full_env = {**os.environ, **(env or {})}
+    full_env = {**os.environ, **getattr(_ctx, "env", {}), **(env or {})}
     if SANDBOX:
         cmd = [*SANDBOX, *cmd]
     cancel = cancel_event()
@@ -506,6 +534,14 @@ def claude_code(task: dict[str, Any], wt: str, handoff: str, cfg: dict[str, Any]
         cmd += ["--model", cfg["model"]]
     if cfg.get("effort"):
         cmd += ["--effort", str(cfg["effort"])]
+    if MCP_CONFIG is not None:
+        try:
+            conf = MCP_CONFIG(task, cfg)
+            if conf:
+                cmd += ["--mcp-config", conf, "--allowedTools", "mcp__hiveswarm"]
+        except Exception:
+            pass
+    cmd += extra_flags(cfg)
     meta: dict[str, Any] = {}
     res = _run(cmd, wt, env, int(cfg.get("timeout", 1800)), emit=emit, parser=claude_parser(meta, wt))
     res.update({k: v for k, v in meta.items() if v is not None})
@@ -517,6 +553,7 @@ def codex(task: dict[str, Any], wt: str, handoff: str, cfg: dict[str, Any], emit
     cmd = ["codex", "exec", "--sandbox", sandbox]
     if cfg.get("effort"):
         cmd += ["-c", f'model_reasoning_effort="{cfg["effort"]}"']
+    cmd += codex_endpoint_args(cfg) + extra_flags(cfg)
     cmd.append(_prompt(task, handoff, wt))
     if cfg.get("model"):
         cmd += ["--model", cfg["model"]]
@@ -534,6 +571,7 @@ def gemini(task: dict[str, Any], wt: str, handoff: str, cfg: dict[str, Any], emi
         cmd.append("--yolo")
     if cfg.get("model"):
         cmd += ["-m", cfg["model"]]
+    cmd += extra_flags(cfg)
     return _run(cmd, wt, None, int(cfg.get("timeout", 1800)), emit=emit)
 
 
@@ -545,6 +583,7 @@ def antigravity(task: dict[str, Any], wt: str, handoff: str, cfg: dict[str, Any]
         inner.append("--sandbox")
     if cfg.get("model"):
         inner += ["--model", cfg["model"]]
+    inner += extra_flags(cfg)
     if cfg.get("pty", True) and shutil.which("script"):
         cmd = ["script", "-qec", shlex.join(inner), "/dev/null"]
     else:
@@ -559,6 +598,7 @@ def cursor(task: dict[str, Any], wt: str, handoff: str, cfg: dict[str, Any], emi
         cmd.insert(1, "--force")
     if cfg.get("model"):
         cmd += ["--model", cfg["model"]]
+    cmd += extra_flags(cfg)
     meta: dict[str, Any] = {}
     return _run(cmd, wt, None, int(cfg.get("timeout", 1800)), emit=emit, parser=cursor_parser(meta, wt))
 
@@ -567,6 +607,7 @@ def opencode(task: dict[str, Any], wt: str, handoff: str, cfg: dict[str, Any], e
     cmd = ["opencode", "run", _prompt(task, handoff, wt)]
     if cfg.get("model"):
         cmd += ["--model", cfg["model"]]
+    cmd += extra_flags(cfg)
     return _run(cmd, wt, None, int(cfg.get("timeout", 1800)), emit=emit)
 
 
@@ -607,6 +648,8 @@ MODEL_LIST_ARGS: dict[str, list[str]] = {
     "antigravity": ["--list-models"],
     "opencode": ["models"],
 }
+
+BUILTIN = ("claude_code", "codex", "gemini", "antigravity", "cursor", "opencode", "prime_agent", "local_direct", "shell")
 
 BINARIES: dict[str, str] = {
     "claude_code": "claude",

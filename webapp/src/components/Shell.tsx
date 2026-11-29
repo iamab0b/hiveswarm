@@ -1,19 +1,25 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import { toast, Toaster } from "sonner";
-import { Hexagon, Moon, Sun, Wifi, WifiOff } from "lucide-react";
+import { Hexagon, Moon, PanelLeft, Search, Sun, Wifi, WifiOff } from "lucide-react";
 import { useStore } from "@/lib/store";
-import { HOME, cn, isLive, roleOf } from "@/lib/utils";
+import { HOME, cn, isLive, isSide } from "@/lib/utils";
 import { appKey } from "@/lib/keys";
 import { Button } from "./ui/button";
 import { Tip, TooltipProvider } from "./ui/fields";
 import { HelpDialog } from "./dialogs";
 import { DetailOverlay } from "./Detail";
+import { Sidebar } from "./Sidebar";
+import { CommandMenu } from "./CommandMenu";
+import { AskHost } from "./Ask";
+import { CreateIssueDialog } from "./work/CreateIssue";
+import { connectApi } from "@/lib/work";
 
 /**
- * The frame around the two tabs. Terminals is the app: one workspace at a time, Home or a project. Control is
- * everything else. A workspace is switched with a key or from Control's project list, never from here: the header
- * only says where you are and which other workspace is waiting for you.
+ * The frame around the three tabs. Terminals is the app: one workspace at a time, Home or a project. Work is the
+ * tracker the agents plan and report in: inbox, issues, triage, goals, waves, reviews. Control is everything else.
+ * The sidebar (Ctrl+Shift+B) lists all of it; over the terminals it stays hidden until you ask for it, so the
+ * window still opens on one terminal.
  */
 export function Shell() {
   const start = useStore((s) => s.start);
@@ -27,6 +33,12 @@ export function Shell() {
   const theme = useStore((s) => s.theme);
   const setTheme = useStore((s) => s.setTheme);
   const closeDetail = useStore((s) => s.closeDetail);
+  const work = useStore((s) => s.work);
+  const sidebar = useStore((s) => s.sidebar);
+  const toggleSidebar = useStore((s) => s.toggleSidebar);
+  const setMenu = useStore((s) => s.setMenu);
+  const setPendingFocus = useStore((s) => s.setPendingFocus);
+  const local = useStore((s) => s.local);
   const [help, setHelp] = useState(false);
   const nav = useNavigate();
   const loc = useLocation();
@@ -34,9 +46,14 @@ export function Shell() {
   const toastsOf = useRef<Record<string, string[]>>({});
   const names = useMemo(() => Object.keys(projects), [projects]);
   const onControl = loc.pathname.startsWith("/control");
-  const current = onControl ? null : loc.pathname.startsWith("/p/") ? decodeURIComponent(loc.pathname.slice(3).split("/")[0]) : HOME;
+  const onWork = loc.pathname.startsWith("/work");
+  const onTerminals = !onControl && !onWork;
+  const current = !onTerminals ? null : loc.pathname.startsWith("/p/") ? decodeURIComponent(loc.pathname.slice(3).split("/")[0]) : HOME;
   const lastTerminals = useRef("/");
-  if (!onControl) lastTerminals.current = loc.pathname;
+  const lastWork = useRef("/work/inbox");
+  if (onTerminals) lastTerminals.current = loc.pathname;
+  if (onWork) lastWork.current = loc.pathname + loc.search;
+  const showSidebar = onTerminals ? sidebar.terminals : onWork ? sidebar.work : false;
 
   const keyOf = (project: string) => {
     if (project === HOME) return "Ctrl+Shift+H";
@@ -89,16 +106,43 @@ export function Shell() {
           return;
         }
         if (k.kind === "control") { closeDetail(); nav(onControl ? lastTerminals.current : "/control"); return; }
-        if (!onControl) window.dispatchEvent(new CustomEvent("hm:tile-key", { detail: k }));
+        if (k.kind === "work") { closeDetail(); nav(onWork ? lastTerminals.current : lastWork.current); return; }
+        if (k.kind === "sidebar") { if (!onControl) toggleSidebar(onWork ? "work" : "terminals"); return; }
+        if (k.kind === "menu") { setMenu(!useStore.getState().menu); return; }
+        if (k.kind === "unread") {
+          // the newest thing that asks for you, wherever it is
+          const st = useStore.getState();
+          const loud = st.inbox.filter((it) => ["permission", "question", "usage_limit", "directive", "stalled"].includes(it.attention.kind))
+            .sort((a, b) => (b.attention.since || b.updated_at) - (a.attention.since || a.updated_at));
+          const pick = loud[0] || st.inbox.slice().sort((a, b) => (b.attention.since || b.updated_at) - (a.attention.since || a.updated_at))[0];
+          if (!pick) { toast("Nothing needs you"); return; }
+          closeDetail();
+          setPendingFocus(pick.id);
+          nav(pick.project === HOME ? "/" : `/p/${pick.project}`);
+          return;
+        }
+        if (k.kind === "shell") {
+          if (!onTerminals) { toast("A shell opens in a workspace: go to the terminals first"); return; }
+          connectApi.shell(current && current !== HOME ? current : null, useStore.getState().local?.hostname || null)
+            .then((r) => setPendingFocus(r.id)).catch((err) => toast.error(String(err.message)));
+          return;
+        }
+        if (onTerminals) window.dispatchEvent(new CustomEvent("hm:tile-key", { detail: k }));
         return;
       }
       const target = e.target as HTMLElement | null;
       const typing = target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable || target.closest(".xterm"));
+      // outside a terminal Ctrl+K is free, so it opens the command menu too
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "k" && !(target && target.closest(".xterm"))) {
+        e.preventDefault();
+        setMenu(!useStore.getState().menu);
+        return;
+      }
       if (!typing && e.key === "?") { e.preventDefault(); setHelp((v) => !v); }
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [names, nav, onControl, closeDetail]);
+  }, [names, nav, onControl, onWork, onTerminals, current, closeDetail, toggleSidebar, setMenu, setPendingFocus]);
 
   // which other workspaces have an agent waiting for you
   const waiting = useMemo(() => {
@@ -110,7 +154,9 @@ export function Shell() {
     return Object.entries(by).filter(([p]) => p !== current);
   }, [inbox, current]);
 
-  const running = useMemo(() => tasks.filter((x) => isLive(x) && roleOf(x) !== "chat").length, [tasks]);
+  const running = useMemo(() => tasks.filter((x) => isLive(x) && !isSide(x)).length, [tasks]);
+  const needYou = work?.inbox.priority || 0;
+  void local;
   const tab = "relative flex h-full items-center px-2.5 text-[13px] transition-colors duration-150";
   const active = "text-fg after:absolute after:inset-x-2.5 after:bottom-0 after:h-0.5 after:rounded-full after:bg-accent";
 
@@ -119,14 +165,22 @@ export function Shell() {
       <div className="flex h-full min-h-0 flex-col">
         <header className="flex h-10 shrink-0 items-center gap-4 border-b border-border bg-surface px-3">
           <span className="flex items-center gap-2">
+            {!onControl ? (
+              <Tip label={`${showSidebar ? "Hide" : "Show"} the sidebar · Ctrl+Shift+B`}>
+                <Button variant="ghost" size="icon-sm" className={cn("-ml-1", showSidebar ? "text-fg" : "text-muted")} aria-label="sidebar" data-sidebar-toggle onClick={() => toggleSidebar(onWork ? "work" : "terminals")}><PanelLeft className="h-3.5 w-3.5" /></Button>
+              </Tip>
+            ) : null}
             <Hexagon className="h-4 w-4 text-fg" strokeWidth={2} />
             <span className="text-[13px] font-semibold tracking-tight">Hiveswarm</span>
           </span>
           <nav className="flex h-full items-center gap-0.5">
-            <NavLink to={lastTerminals.current} className={cn(tab, !onControl ? active : "text-muted hover:text-fg")} data-tab="terminals">Terminals</NavLink>
+            <NavLink to={lastTerminals.current} className={cn(tab, onTerminals ? active : "text-muted hover:text-fg")} data-tab="terminals">Terminals</NavLink>
+            <NavLink to={lastWork.current} className={cn(tab, onWork ? active : "text-muted hover:text-fg")} data-tab="work">
+              Work{needYou ? <span className="num ml-1.5 rounded-full bg-accent px-1.5 text-[10.5px] font-semibold leading-4 text-accent-fg" data-work-badge>{needYou}</span> : null}
+            </NavLink>
             <NavLink to="/control" className={cn(tab, onControl ? active : "text-muted hover:text-fg")} data-tab="control">Control</NavLink>
           </nav>
-          {!onControl ? (
+          {onTerminals ? (
             <span className="flex min-w-0 items-center gap-2 text-[12px]" data-current-workspace={current === HOME ? "home" : current || ""}>
               <span className="text-dim">workspace</span>
               <span className="truncate font-medium text-fg">{current === HOME ? "Home" : current}</span>
@@ -150,13 +204,15 @@ export function Shell() {
             <span><kbd className="key">H</kbd> home</span>
             <span><kbd className="key">1–9</kbd> projects</span>
             <span><kbd className="key">←→↑↓</kbd> focus</span>
-            <span><kbd className="key">Z</kbd> zoom</span>
-            <span><kbd className="key">P</kbd> control</span>
+            <span><kbd className="key">U</kbd> needs you</span>
+            <span><kbd className="key">B</kbd> sidebar</span>
+            <span><kbd className="key">K</kbd> menu</span>
           </div>
           <span className="hidden items-center gap-1.5 text-[12px] text-muted md:flex">
             <span className={cn("h-1.5 w-1.5 rounded-full", running ? "bg-fg live-dot" : "bg-dim")} /><span className="num text-fg">{running}</span> at work
           </span>
           <div className="flex items-center gap-0.5">
+            <Tip label="Command menu · Ctrl+Shift+K"><Button variant="ghost" size="icon-sm" onClick={() => setMenu(true)} className="text-muted" aria-label="command menu" data-menu-button><Search className="h-3.5 w-3.5" /></Button></Tip>
             <Tip label="Keys"><Button variant="ghost" size="icon-sm" onClick={() => setHelp(true)} className="text-muted" aria-label="keys">?</Button></Tip>
             <Tip label={theme === "dark" ? "Light theme" : "Dark theme"}>
               <Button variant="ghost" size="icon-sm" onClick={() => setTheme(theme === "dark" ? "light" : "dark")} className="text-muted" aria-label="theme">
@@ -170,11 +226,17 @@ export function Shell() {
             </Tip>
           </div>
         </header>
-        <main className="min-h-0 min-w-0 flex-1 overflow-hidden">
-          <Outlet />
-        </main>
+        <div className="flex min-h-0 min-w-0 flex-1">
+          {showSidebar ? <Sidebar current={current} /> : null}
+          <main className="min-h-0 min-w-0 flex-1 overflow-hidden">
+            <Outlet />
+          </main>
+        </div>
         <DetailOverlay />
+        <CommandMenu onHelp={() => setHelp(true)} />
+        <CreateIssueDialog />
         <HelpDialog open={help} onOpenChange={setHelp} />
+        <AskHost />
         <Toaster
           theme={theme}
           position="bottom-right"

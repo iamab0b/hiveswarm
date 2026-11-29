@@ -30,7 +30,7 @@ export function useSize<T extends HTMLElement>() {
   return [ref, size] as const;
 }
 
-const ROLE_WORD: Record<TileRole, string> = { chat: "chat", lead: "lead", session: "agent", task: "task" };
+const ROLE_WORD: Record<TileRole, string> = { chat: "chat", lead: "lead", session: "agent", task: "task", shell: "shell" };
 
 function StateText({ t, att }: { t: Task; att: Attention | null }) {
   const sess = sessionOf(t);
@@ -79,10 +79,11 @@ export function Tile({ t, role, focused, zoomed, collapsed, now, where, onFocus,
   const [bodyRef, size] = useSize<HTMLDivElement>();
   const [attach, setAttach] = useState(true);
   const sess = sessionOf(t);
-  const att = role === "chat" ? null : loudAttention(t);
+  const mine = role === "chat" || role === "shell";  // a terminal of your own: nothing in it asks for you
+  const att = mine ? null : loudAttention(t);
   const agent = taskAgent(t);
   const row = agents.find((a) => a.agent_id === agent);
-  const adapter = agentAdapter(agent, row?.provider);
+  const adapter = (role === "chat" && sess.definition?.adapter) || agentAdapter(agent, row?.provider);
   const model = role === "chat" ? sess.model : row?.model;
   const effort = role === "chat" ? sess.effort : row?.effort;
   const ended = isTerminal(t.state);
@@ -92,14 +93,14 @@ export function Tile({ t, role, focused, zoomed, collapsed, now, where, onFocus,
 
   // The chat agent and the lead are what you type into, so theirs is always the real terminal. An agent's becomes
   // a miniature when its tile is too small to work in (with some slack, so a drag across the line does not flicker).
-  const always = role === "chat" || role === "lead" || zoomed;
+  const always = role === "chat" || role === "lead" || role === "shell" || zoomed;
   useEffect(() => {
     if (always) { setAttach(true); return; }
     if (!size.w || !size.h) return;
     setAttach((cur) => (cur ? size.w >= ATTACH_KEEP.w && size.h >= ATTACH_KEEP.h : size.w >= ATTACH_MIN.w && size.h >= ATTACH_MIN.h));
   }, [size.w, size.h, always]);
 
-  const title = role === "chat" ? (where || "Home") : role === "lead" ? t.project : firstLine(t.spec, 120);
+  const title = role === "chat" ? (where || "Home") : role === "lead" ? t.project : role === "shell" ? `${sess.name || "shell"} on ${sess.host || "this machine"}` : firstLine(t.spec, 120);
   const log = (entries || []).filter((e) => !e.source.endsWith(":think"));
 
   return (
@@ -111,12 +112,13 @@ export function Tile({ t, role, focused, zoomed, collapsed, now, where, onFocus,
         <span className={cn("flex shrink-0 items-center gap-1 text-[12px] font-medium", focused ? "text-fg" : "text-muted")}>
           {role === "lead" ? <Crown className="h-3 w-3" /> : null}{ROLE_WORD[role]}
         </span>
-        <AgentChip agent={agent} provider={adapter} label={adapter ? agentLabel(adapter) : undefined} size="sm" className="shrink-0 @max-[380px]:hidden" />
-        <span className="hidden shrink-0 items-center @max-[380px]:inline-flex @max-[150px]:hidden" title={agentLabel(adapter || agent)}><AgentDot agent={agent} provider={adapter} /></span>
+        {role !== "shell" ? <AgentChip agent={agent} provider={adapter} label={adapter ? agentLabel(adapter) : undefined} size="sm" className="shrink-0 @max-[380px]:hidden" /> : null}
+        {role !== "shell" ? <span className="hidden shrink-0 items-center @max-[380px]:inline-flex @max-[150px]:hidden" title={agentLabel(adapter || agent)}><AgentDot agent={agent} provider={adapter} /></span> : null}
+        {sess.specialist ? <span className="shrink-0 rounded-sm border border-border px-1 text-[11px] leading-4 text-muted @max-[520px]:hidden" title={`working as ${sess.specialist}`} data-specialist>{sess.specialist.split("/").pop()}</span> : null}
         {model || effort ? <span className="mono shrink-0 text-[11px] text-dim @max-[460px]:hidden">{[model, effort].filter(Boolean).join(" · ")}</span> : null}
         <span className={cn("min-w-0 flex-1 basis-0 truncate text-[12px]", focused ? "text-fg" : "text-muted")} title={role === "chat" || role === "lead" ? undefined : t.spec}>{title}</span>
-        {!ended && role !== "chat" ? <StepTimer entries={entries || []} agent={agent} now={now} compact className="shrink-0 @max-[520px]:hidden" /> : null}
-        {role === "chat" && !sess.tmux ? <StateText t={t} att={null} /> : role !== "chat" ? <StateText t={t} att={att} /> : null}
+        {!ended && !mine ? <StepTimer entries={entries || []} agent={agent} now={now} compact className="shrink-0 @max-[520px]:hidden" /> : null}
+        {mine && !sess.tmux ? <StateText t={t} att={null} /> : !mine ? <StateText t={t} att={att} /> : null}
         <div className="flex shrink-0 items-center">
           {onFresh ? <Tip label="Start a fresh chat"><Button size="icon-xs" variant="ghost" className="text-dim hover:text-fg" aria-label="fresh chat" onClick={onFresh}><RotateCcw className="h-3 w-3" /></Button></Tip> : null}
           <Tip label={zoomed ? "Back to the tiles · Ctrl+Shift+Z" : "Zoom · Ctrl+Shift+Z"}>
@@ -125,7 +127,7 @@ export function Tile({ t, role, focused, zoomed, collapsed, now, where, onFocus,
           <Tip label="Details · Ctrl+Shift+D">
             <Button size="icon-xs" variant="ghost" className="text-dim hover:text-fg @max-[200px]:hidden" aria-label="details" onClick={() => openDetail(t.id)}><PanelRight className="h-3 w-3" /></Button>
           </Tip>
-          <Tip label={role === "chat" ? "Close this chat agent" : isSession ? "Stop this agent" : "Cancel this task"}>
+          <Tip label={role === "chat" ? "Close this chat agent" : role === "shell" ? "Close this shell" : isSession ? "Stop this agent" : "Cancel this task"}>
             <Button size="icon-xs" variant="ghost" className="text-dim hover:text-danger" aria-label="stop" onClick={onStop}><X className="h-3 w-3" /></Button>
           </Tip>
         </div>
@@ -143,9 +145,9 @@ export function Tile({ t, role, focused, zoomed, collapsed, now, where, onFocus,
           </>
         ) : isSession && !sess.tmux && !ended ? (
           <div className="flex h-full flex-col items-center justify-center gap-1 px-6 text-center">
-            <div className="text-[13px] font-medium text-fg">{role === "chat" ? "Starting the chat agent" : role === "lead" ? "Starting the lead" : "Starting"}</div>
+            <div className="text-[13px] font-medium text-fg">{role === "chat" ? "Starting the chat agent" : role === "lead" ? "Starting the lead" : role === "shell" ? "Opening a shell" : "Starting"}</div>
             <div className="max-w-sm text-[12px] leading-[18px] text-muted">
-              {t.state === "running" || t.state === "claimed" ? "Claude Code is opening in its terminal." : `Waiting for a free lane on ${agentLabel(adapter || agent)}${row ? "" : " (its worker has not registered it yet)"}.`}
+              {role === "shell" ? "A shell of your own on this machine's worker." : t.state === "running" || t.state === "claimed" ? `${agentLabel(adapter || agent)} is opening in its terminal.` : `Waiting for a free lane on ${agentLabel(adapter || agent)}${row ? "" : " (its worker has not registered it yet)"}.`}
             </div>
           </div>
         ) : (

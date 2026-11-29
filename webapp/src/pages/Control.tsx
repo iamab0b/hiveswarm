@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import { toast } from "sonner";
 import { ChevronDown, ChevronRight, Loader2, RefreshCw } from "lucide-react";
 import { api } from "@/lib/api";
 import { useStore } from "@/lib/store";
 import type { Plan, ProjectSettings, Subscription, Task } from "@/lib/types";
-import { age, agentLabel, cn, isLive, isTerminal, loudAttention, roleOf, sessionOf } from "@/lib/utils";
+import { age, agentLabel, cn, isLive, isSide, isTerminal, loudAttention, roleOf, sessionOf } from "@/lib/utils";
 import { AgentDot, EmptyState, PageHeader } from "@/components/bits";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -17,20 +17,22 @@ import { NO_PROFILE, ProfilePicker, ProfilesSection } from "@/components/Profile
 import { StandingOrders } from "@/components/StandingOrders";
 import { DeferredList } from "@/components/Deferred";
 import { AgentsSection } from "@/components/AgentCards";
+import { EndpointsAndHarnesses } from "@/components/Connections";
+import { CatalogSection, ProjectStaffing } from "@/components/Catalog";
 import { FeedPanel, HistoryTable, StatsPanel } from "@/components/Activity";
 
-const SECTIONS = [["projects", "Projects"], ["subscriptions", "Subscriptions"], ["profiles", "Profiles"], ["agents", "Agents"], ["activity", "Activity"]] as const;
+const SECTIONS = [["projects", "Projects"], ["connections", "Connections"], ["profiles", "Profiles"], ["catalog", "Catalog"], ["agents", "Agents"], ["activity", "Activity"]] as const;
 
 /** What a project is doing, in a few words, from its tasks. */
 function projectStatus(tasks: Task[]): { text: string; needs: number; live: number } {
   const live = tasks.filter((t) => isLive(t));
   const lead = live.find((t) => roleOf(t) === "lead");
   const agents = live.filter((t) => roleOf(t) === "session" || roleOf(t) === "task");
-  const needs = live.filter((t) => roleOf(t) !== "chat" && loudAttention(t)).length;
+  const needs = live.filter((t) => !isSide(t) && loudAttention(t)).length;
   const parts: string[] = [];
   if (lead) parts.push(`lead ${sessionOf(lead).turn === "working" ? "working" : sessionOf(lead).tmux ? "idle" : "starting"}`);
   if (agents.length) parts.push(`${agents.length} agent${agents.length === 1 ? "" : "s"} at work`);
-  if (!parts.length) parts.push(tasks.some((t) => roleOf(t) !== "chat") ? "idle" : "not started");
+  if (!parts.length) parts.push(tasks.some((t) => !isSide(t)) ? "idle" : "not started");
   return { text: parts.join(" · "), needs, live: agents.length + (lead ? 1 : 0) };
 }
 
@@ -131,6 +133,7 @@ function ProjectDialog({ name, open, onOpenChange, onDelete }: { name: string | 
           <div className="grid content-start gap-5">
             <PlanBlock project={name} />
             <StandingOrders project={name} title="Standing orders for every agent" />
+            <ProjectStaffing project={name} />
             <DeferredList project={name} />
           </div>
         </DialogBody>
@@ -265,7 +268,7 @@ function SubscriptionsSection() {
     <div data-subscriptions>
       <div className="mb-2">
         <div className="text-label text-fg">Subscriptions</div>
-        <div className="text-[12px] text-muted">The agent CLIs on {host || "this machine"} and whether each is signed in. Every lane of a CLI shares its one sign-in, so its rate limits apply to all of them together.</div>
+        <div className="text-[12px] text-muted">The agent CLIs on {host || "this machine"} and whether each is signed in. Every lane of a CLI shares its one sign-in, so its rate limits apply to all of them together. An agent that runs through an API endpoint below uses that endpoint's key instead.</div>
       </div>
       <Card className="divide-y divide-border overflow-hidden">
         {shown.map((s) => {
@@ -304,11 +307,17 @@ function SubscriptionsSection() {
  *  that say which agents a project gets and how many, the agents themselves, and what they have been doing. */
 export default function ControlPage() {
   const tasks = useStore((s) => s.tasks);
-  const running = tasks.filter((t) => !isTerminal(t.state) && roleOf(t) !== "chat" && isLive(t)).length;
+  const running = tasks.filter((t) => !isTerminal(t.state) && !isSide(t) && isLive(t)).length;
+  const loc = useLocation();
+  // the command menu links to a section: /control#catalog
+  useEffect(() => {
+    const id = loc.hash.replace("#", "");
+    if (id) requestAnimationFrame(() => document.getElementById(id)?.scrollIntoView({ block: "start" }));
+  }, [loc.hash]);
   return (
     <div className="h-full overflow-y-auto" data-control>
       <div className="mx-auto max-w-[1200px] px-6 py-5">
-        <PageHeader title="Control" subtitle="Projects, the subscriptions connected, and the agents: which ones a project gets and how many."
+        <PageHeader title="Control" subtitle="Projects, what is connected (subscriptions, API endpoints, harnesses), the agents a project gets, and the catalog of specialists."
           right={(
             <nav className="flex items-center gap-3 text-[12px]">
               {SECTIONS.map(([id, label]) => <a key={id} href={`#${id}`} className="text-muted hover:text-fg" onClick={(e) => { e.preventDefault(); document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" }); }}>{label}</a>)}
@@ -317,8 +326,9 @@ export default function ControlPage() {
           )} />
         <div className="grid gap-10">
           <section id="projects"><ProjectsSection /></section>
-          <section id="subscriptions"><SubscriptionsSection /></section>
+          <section id="connections" className="grid gap-6"><div id="subscriptions"><SubscriptionsSection /></div><EndpointsAndHarnesses /></section>
           <section id="profiles"><ProfilesSection /></section>
+          <section id="catalog"><CatalogSection /></section>
           <section id="agents">
             <div className="mb-2">
               <div className="text-label text-fg">Agents</div>

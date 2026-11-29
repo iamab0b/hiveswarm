@@ -6,7 +6,8 @@ Needs tmux, Playwright with Chromium (`playwright install chromium`, or HIVESWAR
 and `hiveswarm-mcp` on PATH (it is, inside the project's virtualenv) for the chat agent and the lead.
 
 It drives the app the way a person does: the window opens on the Home chat, the chat agent starts a project and the
-view follows it, a busy project's workspace tiles its agents, and the Control tab holds the rest.
+view follows it, a busy project's workspace tiles its agents, the Work tab shows the tracker the agents work from,
+and the Control tab holds the rest.
 """
 from __future__ import annotations
 
@@ -124,6 +125,44 @@ def main() -> int:
                                             {"adapter": "codex", "model": "gpt-5.5", "effort": "high", "count": 1}]})
         stack.post("/settings", {"default_profile": "deep", "chat_model": "sonnet"})
 
+        # ── connections and the catalog: an endpoint, a declared harness, one pack turned on ──
+        stack.post("/endpoints", {"name": "openrouter", "format": "openai", "base_url": "https://openrouter.ai/api/v1", "key_env": "OPENROUTER_API_KEY",
+                                  "models": {"qwen/qwen3-coder": 262144, "moonshotai/kimi-k2": 131072}, "note": "open models for the cheap lanes"})
+        stack.post("/endpoints", {"name": "spark", "format": "openai", "base_url": "http://spark:8080/v1", "models": {"coder": 131072}, "note": "the local model box"})
+        stack.post("/harnesses", {"name": "goose", "kind": "acp", "command": ["goose", "acp"], "note": "an Agent Client Protocol agent"})
+        stack.post("/harnesses", {"name": "aider", "kind": "cli", "headless": ["aider", "--yes-always", "--no-auto-commits", "--model", "{model}", "--message", "{prompt}"],
+                                  "interactive": ["aider", "--no-auto-commits", "--model", "{model}"]})
+        stack.post("/catalog/packs/core", {"enabled": True})
+
+        # ── the tracker: what the lead planned, what agents filed, a run that waits for review ──
+        goal = stack.post("/goals", {"project": "demo", "name": "Arithmetic v1", "summary": "divide, power and modulo, with tests and docs",
+                                     "description": "## What\nThe four missing operations, each with a test.\n\n## Out of scope\n- a CLI\n- complex numbers",
+                                     "milestones": ["Design", "Build", "Docs"], "target_date": "2027-01-31", "actor": "lead"})
+        stack.post("/waves", {"project": "demo", "days": 7})
+        stack.post("/waves", {"project": "demo", "days": 7, "name": "Hardening"})
+
+        def issue(**k):
+            return stack.post("/issues", {"project": "demo", "actor": "lead", **k})
+        first = issue(title="divide() that raises on zero", status="todo", priority="high", labels=["feature"], goal=goal["id"], wave="active",
+                      description="Add `divide(a, b)` to `add.py`.\n\n- raise `ZeroDivisionError` with a clear message when `b` is 0\n- keep the module a single file",
+                      acceptance="python3 -c 'import add'")
+        issue(title="Tests for both branches of divide()", status="todo", priority="medium", labels=["tests"], goal=goal["id"], wave="active", blocked_by=[first["key"]])
+        issue(title="Reject non-numeric input", status="backlog", priority="low", labels=["bug"], parent=first["key"])
+        issue(title="README section for divide()", status="backlog", labels=["docs"], goal=goal["id"], specialist="core/doc-updater")
+        issue(title="Publish to the package index", status="backlog", actor="you")
+        stack.post("/issues", {"project": "demo", "title": "add() silently accepts strings", "actor": "claude_code", "source": "agent", "labels": ["bug"],
+                               "description": "Found while adding type hints: `add('1', '2')` returns `'12'`."})
+        stack.post("/issues", {"project": "demo", "title": "The test file has no failing case for subtract()", "actor": "codex", "source": "agent"})
+        stack.post(f"/issues/{first['key']}/comment", {"body": "Raise, do not return `None`: callers check with `try`.", "actor": "lead"})
+        stack.post("/pages", {"project": "demo", "title": "Design: arithmetic", "goal": goal["id"], "actor": "lead",
+                              "body": "# Design\n\n## Approach\nPure functions in one module.\n\n```python\ndef divide(a: float, b: float) -> float: ...\n```"})
+        stack.post(f"/goals/{goal['id']}/updates", {"body": "divide() is in review; its tests are next.", "health": "on_track", "actor": "lead"})
+        stack.post("/mail", {"to": "you", "sender": "lead:demo", "subject": "The design page is ready", "body": "Two open questions at the bottom.", "project": "demo"})
+        stack.post("/staffing", {"project": "demo", "role": "review", "need": "A second pair of eyes on the error handling.", "asked_by": "lead"})
+        stack.post("/views", {"name": "Bugs", "project": "demo", "filters": {"label": "bug"}, "starred": True})
+        review = stack.post(f"/issues/{first['key']}/start", {"agent": "claude_code"})["run"]
+        stack.wait_for(lambda: stack.state(review) == "done", 120, "the run that waits for review")
+
         with sync_playwright() as play:
             browser, pg = open_window(play, os.environ.get("HIVESWARM_E2E_CHROMIUM"))
             errors: list[str] = []
@@ -185,6 +224,71 @@ def main() -> int:
             stack.wait_for(lambda: sum(1 for t in stack.get("/tasks", project="demo", limit=100) if t["state"] in ("running", "verifying")) >= 10, 90, "the swarm to fill up")
             shot("06-many-agents.png", 5000)
 
+            # ── the sidebar, a shell of your own beside the agents, and find in a terminal ──
+            pg.keyboard.press(f"Control+Shift+Digit{names.index('orbit') + 1}")
+            pg.wait_for_url("**/p/orbit", timeout=10000)
+            chat_terminal(pg, "orbit")
+            pg.keyboard.press("Control+Shift+KeyB")
+            pg.locator("[data-sidebar]").wait_for(timeout=5000)
+            pg.keyboard.press("Control+Shift+KeyS")
+            sh = pg.locator("[data-workspace=orbit] [data-tile][data-role=shell]")
+            sh.locator("[data-term=attach] .xterm-screen").wait_for(timeout=40000)
+            sid = sh.get_attribute("data-tile")
+            stack.wait_for(lambda: stack.session(sid).get("tmux"), 20, "the shell to open")
+            pg.wait_for_function("id => document.querySelector(`[data-tile='${id}']`)?.dataset.focused === 'true'", arg=sid, timeout=10000)
+            pg.wait_for_timeout(1000)
+            pg.keyboard.type("git log --oneline | head -3; echo period-ok")
+            pg.keyboard.press("Enter")
+            stack.wait_for(lambda: "period-ok" in screen(stack, sid), 20, "the shell to run a command")
+            pg.keyboard.press("Control+Shift+KeyF")
+            pg.locator(f"[data-find='{sid}']").wait_for(timeout=5000)
+            pg.wait_for_function("id => document.activeElement === document.querySelector(`[data-find='${id}'] input`)", arg=sid, timeout=5000)
+            pg.keyboard.type("period")
+            pg.locator(f"[data-find='{sid}'] [data-find-hits]").wait_for(timeout=10000)
+            shot("12-sidebar-shell-find.png", 1200)
+            pg.keyboard.press("Escape")
+            stack.post(f"/shells/{sid}/close")
+            pg.keyboard.press("Control+Shift+KeyB")
+            pg.locator("[data-sidebar]").wait_for(state="detached", timeout=5000)
+
+            # ── the Work tab: the tracker the agents work from ──
+            pg.goto(base + "/work/inbox", wait_until="load")
+            pg.locator("[data-notification=attention]", has_text="asks for approval").first.click()
+            pg.locator("[data-attention-card]").first.wait_for(timeout=10000)
+            shot("13-work-inbox.png", 1500)
+            pg.goto(base + "/work/p/demo/issues", wait_until="load")
+            pg.locator("[data-issue-row]").first.wait_for(timeout=15000)
+            shot("14-work-issues.png", 1200)
+            pg.locator("[data-layout=board]").click()
+            pg.locator("[data-issue-board]").wait_for(timeout=5000)
+            shot("15-work-board.png", 1200)
+            pg.locator("[data-layout=list]").click()
+            pg.goto(base + "/work/p/demo/triage", wait_until="load")
+            pg.locator("[data-triage-row]").first.wait_for(timeout=15000)
+            pg.keyboard.press("Space")
+            shot("16-work-triage.png", 1500)
+            pg.keyboard.press("Escape")
+            pg.goto(base + f"/work/issue/{first['key']}", wait_until="load")
+            pg.locator(f"[data-issue-view='{first['key']}']").wait_for(timeout=15000)
+            shot("17-work-issue.png", 1500)
+            pg.goto(base + "/work/reviews", wait_until="load")
+            pg.locator(f"[data-review='{review}']").click()
+            pg.locator("[data-diff]").wait_for(timeout=15000)
+            shot("18-work-reviews.png", 1200)
+            pg.goto(base + f"/work/goals/{goal['id']}", wait_until="load")
+            pg.locator("[data-goal]").wait_for(timeout=15000)
+            shot("19-work-goal.png", 1200)
+            pg.goto(base + "/work/my", wait_until="load")
+            pg.locator("[data-focus-group]").first.wait_for(timeout=15000)
+            pg.keyboard.press("Control+KeyK")
+            pg.locator("[data-command-menu]").wait_for(timeout=5000)
+            pg.keyboard.type("div")
+            pg.locator("[data-command-menu] [data-cmd]", has_text="divide()").first.wait_for(timeout=10000)
+            shot("20-command-menu.png", 800)
+            pg.keyboard.press("Escape")
+            pg.goto(base + "/p/demo", wait_until="load")
+            chat_terminal(pg, "demo")
+
             # ── the other tab ──
             pg.keyboard.press("Control+Shift+KeyP")
             pg.wait_for_url("**/control", timeout=10000)
@@ -193,6 +297,9 @@ def main() -> int:
             shot("08-control-agents.png", 1200)
             pg.evaluate("document.getElementById('activity').scrollIntoView({block: 'start'})")
             shot("09-control-activity.png", 2500)
+            for section, name in (("connections", "22-connections.png"), ("catalog", "23-catalog.png")):
+                pg.evaluate("id => { document.getElementById(id).scrollIntoView({block: 'start'}); document.querySelector('[data-control]').scrollBy(0, -20); }", section)
+                shot(name, 1500)
             pg.evaluate("document.querySelector('[data-control]').scrollTo(0, 0)")
             pg.locator("[data-project-settings=demo]").click()
             pg.locator("[data-project-dialog=demo] [data-plan] button").click()

@@ -58,8 +58,9 @@ def conn() -> sqlite3.Connection:
 
 _COLUMNS = {
     "agents": [("capacity", "INTEGER NOT NULL DEFAULT 1"), ("desired_capacity", "INTEGER"), ("provider", "TEXT"),
-               ("model", "TEXT"), ("effort", "TEXT"), ("configured", "INTEGER"), ("profile", "TEXT")],
-    "tasks": [("kind", "TEXT NOT NULL DEFAULT 'task'"), ("session", "TEXT"), ("preferred_agent", "TEXT"), ("flags", "TEXT")],
+               ("model", "TEXT"), ("effort", "TEXT"), ("configured", "INTEGER"), ("profile", "TEXT"), ("context", "INTEGER")],
+    "tasks": [("kind", "TEXT NOT NULL DEFAULT 'task'"), ("session", "TEXT"), ("preferred_agent", "TEXT"), ("flags", "TEXT"),
+              ("issue_id", "TEXT"), ("merged_at", "INTEGER"), ("specialist", "TEXT")],
     "attempts": [("steps", "INTEGER"), ("step_avg_s", "REAL"), ("step_p90_s", "REAL"), ("step_max_s", "REAL"),
                  ("slow_steps", "INTEGER"), ("silence_max_s", "REAL"), ("first_action_s", "REAL"), ("think_avg_s", "REAL"),
                  ("ruleset", "TEXT"), ("lines_changed", "INTEGER"), ("untested", "INTEGER"), ("handoff", "TEXT")],
@@ -75,12 +76,24 @@ def migrate() -> None:
     c = conn()
     with _migrate_lock():
         c.executescript(sql)
+        added: set[str] = set()
         for table, cols in _COLUMNS.items():
             have = {r["name"] for r in c.execute(f"PRAGMA table_info({table})").fetchall()}
             for name, decl in cols:
                 if name not in have:
                     with contextlib.suppress(sqlite3.OperationalError):
                         c.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+                        added.add(f"{table}.{name}")
+        # an index on a column added above cannot be in schema.sql, which runs before the column exists
+        with contextlib.suppress(sqlite3.OperationalError):
+            c.execute("CREATE INDEX IF NOT EXISTS idx_tasks_issue ON tasks(issue_id)")
+        if "tasks.merged_at" in added:
+            # Before 0.5 a merge was only a line in the task's log. Carry it over, so a task merged long ago does
+            # not look like one that still waits for a yes.
+            with contextlib.suppress(sqlite3.OperationalError):
+                c.execute("""UPDATE tasks SET merged_at = updated_at WHERE state = 'done' AND merged_at IS NULL AND id IN
+                             (SELECT task_id FROM task_logs WHERE source = 'daemon' AND chunk LIKE 'merged %')""")
+                c.commit()
 
 
 @contextmanager
@@ -154,6 +167,9 @@ def task_list(project: str | None = None, state: str | None = None, limit: int =
     return all_(f"SELECT * FROM tasks {where} ORDER BY created_at DESC LIMIT ?", *params, limit)
 
 
+STATE_HOOKS: list[Any] = []  # called with (task id, new state) after a task's state is set; the tracker follows runs this way
+
+
 def task_set_state(tid: str, state: str, **fields: Any) -> None:
     sets = ["state = ?", "updated_at = ?"]
     params: list[Any] = [state, now()]
@@ -163,6 +179,12 @@ def task_set_state(tid: str, state: str, **fields: Any) -> None:
     params.append(tid)
     with tx() as c:
         c.execute(f"UPDATE tasks SET {', '.join(sets)} WHERE id = ?", params)
+    for hook in STATE_HOOKS:
+        try:
+            hook(tid, state)
+        except Exception:
+            import logging
+            logging.getLogger("hiveswarm.db").exception("state hook failed for %s", tid)
 
 
 def task_classified_queue(limit: int = 25) -> list[sqlite3.Row]:
@@ -246,7 +268,7 @@ def agent_retire(agent_id: str) -> None:
 
 def agent_register(agent_id: str, host: str | None, capabilities: list[str], capacity: int = 1,
                    provider: str | None = None, model: str | None = None, effort: str | None = None,
-                   configured: int | None = None, profile: str | None = None) -> sqlite3.Row | None:
+                   configured: int | None = None, profile: str | None = None, context: int | None = None) -> sqlite3.Row | None:
     """Record a worker's agent with the lanes it actually runs (`capacity`), the lanes its worker.toml asks for
     (`configured`) and the profile that wrote its table, if one did. `desired_capacity` (set from the app or
     `hm agents --set`) is kept across registrations; the worker reads it from the returned row and sizes its lanes
@@ -255,14 +277,14 @@ def agent_register(agent_id: str, host: str | None, capabilities: list[str], cap
     import json as _json
     with tx() as c:
         c.execute(
-            """INSERT INTO agents (agent_id, host, capabilities, last_seen, registered_at, capacity, provider, model, effort, configured, profile)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """INSERT INTO agents (agent_id, host, capabilities, last_seen, registered_at, capacity, provider, model, effort, configured, profile, context)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(agent_id) DO UPDATE SET host=excluded.host, capabilities=excluded.capabilities,
                  last_seen=excluded.last_seen, capacity=excluded.capacity,
                  provider=COALESCE(excluded.provider, agents.provider), model=excluded.model, effort=excluded.effort,
-                 configured=COALESCE(excluded.configured, agents.configured), profile=excluded.profile""",
+                 configured=COALESCE(excluded.configured, agents.configured), profile=excluded.profile, context=excluded.context""",
             (agent_id, host, _json.dumps(capabilities), t, t, max(0, int(capacity)), provider, model, effort,
-             None if configured is None else max(0, int(configured)), profile or None),
+             None if configured is None else max(0, int(configured)), profile or None, int(context) if context else None),
         )
     return one("SELECT * FROM agents WHERE agent_id = ?", agent_id)
 
@@ -423,7 +445,7 @@ def deferred_resolve(did: str, by: str | None, note: str | None = None) -> sqlit
 
 # A chat agent's session is not work of the project: it does not start it (a profile stays changeable until the
 # first task or lead) and is not counted among its tasks. sessions.put() writes the JSON this matches.
-NOT_CHAT = "(session IS NULL OR session NOT LIKE '%\"role\": \"chat\"%')"
+NOT_CHAT = ("(session IS NULL OR (session NOT LIKE '%\"role\": \"chat\"%' AND session NOT LIKE '%\"role\": \"shell\"%'))")
 
 
 def task_counts_by_project() -> dict[str, int]:

@@ -302,7 +302,7 @@ hook("SessionStart", {"source": "startup"})
 say(f"> {prompt.strip().splitlines()[0][:100]}")
 user(prompt)
 
-if opts["mcp-config"]:
+if opts["mcp-config"] and MCP_ENV.get("HIVESWARM_ROLE") != "worker":
     import asyncio
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client

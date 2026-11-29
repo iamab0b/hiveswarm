@@ -1,0 +1,40 @@
+title = "Security testing"
+description = "Tests your own running system for weaknesses and files what it finds as issues: a mapper, an operator that runs established scanners, a verifier that accepts a finding only with evidence, a reporter and a retester. It detects and documents; it does not exploit."
+license = "MIT"
+scoped = true
+notice = "Written for Hiveswarm. Runs only against the targets a project declares (loopback and private addresses), only in a session where you approve every action."
+
+[specialists.mapper]
+title = "Surface mapper"
+roles = ["security"]
+skills = ["rules-of-engagement"]
+harness = "claude_code"
+model = "sonnet"
+
+[specialists.operator]
+title = "Scanner operator"
+roles = ["security", "testing"]
+skills = ["rules-of-engagement"]
+harness = "claude_code"
+model = "sonnet"
+
+[specialists.verifier]
+title = "Finding verifier"
+roles = ["security", "review"]
+skills = ["rules-of-engagement"]
+harness = "claude_code"
+model = "opus"
+
+[specialists.reporter]
+title = "Finding reporter"
+roles = ["security", "docs"]
+skills = ["rules-of-engagement"]
+harness = "claude_code"
+model = "sonnet"
+
+[specialists.retester]
+title = "Retester"
+roles = ["security", "testing"]
+skills = ["rules-of-engagement"]
+harness = "claude_code"
+model = "sonnet"

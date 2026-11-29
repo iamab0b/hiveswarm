@@ -1,0 +1,32 @@
+title = "Product team"
+description = "Takes an idea to a build plan the way a small product team would: a product manager writes the requirements, an architect the design, a project manager breaks it into issues in dependency order, and a QA engineer tests what gets built. Your own agents write the code."
+license = "MIT"
+notice = "Written for Hiveswarm. The order of work (requirements, design, task breakdown, code, test) follows the standard operating procedure described by MetaGPT (https://github.com/FoundationAgents/MetaGPT, MIT); no MetaGPT code or prompts are included."
+
+[specialists.product-manager]
+title = "Product manager"
+roles = ["product", "planning"]
+skills = ["product-procedure"]
+harness = "claude_code"
+model = "opus"
+
+[specialists.architect]
+title = "System architect"
+roles = ["architecture", "planning"]
+skills = ["product-procedure"]
+harness = "claude_code"
+model = "opus"
+
+[specialists.project-manager]
+title = "Project manager"
+roles = ["planning"]
+skills = ["product-procedure"]
+harness = "claude_code"
+model = "sonnet"
+
+[specialists.qa-engineer]
+title = "QA engineer"
+roles = ["testing", "review"]
+skills = ["product-procedure"]
+harness = "claude_code"
+model = "sonnet"

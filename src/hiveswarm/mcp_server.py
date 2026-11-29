@@ -25,6 +25,10 @@ ORIGIN = os.environ.get("HIVESWARM_ORIGIN", "")
 # hm_start_project / hm_start_lead. "advisor" (0.2-0.3) is the chat role without those two.
 ROLE = os.environ.get("HIVESWARM_ROLE", "lead")
 CHAT_SESSION = os.environ.get("HIVESWARM_CHAT_SESSION", "")  # the chat agent's own session id, set by the worker
+TASK = os.environ.get("HIVESWARM_TASK", "")        # worker role: the task or session this agent is working in
+PROJECT = os.environ.get("HIVESWARM_PROJECT", "")  # worker role: its project
+# Who this server's writes to the tracker are signed as: the chat agent, an agent at work (shown as its own name), or the lead.
+ACTOR = "chat" if ROLE in ("chat", "advisor") else f"run:{TASK}" if ROLE == "worker" and TASK else "lead"
 _HEADERS = {"Authorization": f"Bearer {TOKEN}"} if TOKEN else {}
 
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -41,8 +45,15 @@ mcp = _Server(
         "hm_diff / hm_tail → hm_merge, hm_retry with a better spec, or hm_cancel. Keep the human informed: they see "
         "everything you do in the Hiveswarm app. Save the plan with hm_plan; when hm_wait returns briefs from the "
         "chat agent, act on them and hm_resume."
-        + (" This server runs in the CHAT role: read-only views, the plan, pause/resume and briefs, and "
+        " Work is tracked as ISSUES (ORB-12): plan as issues (hm_issue_create, with parent / blocks), hand one to an "
+        "agent with hm_delegate (or pass `issue` to hm_add_tasks), read what is ready with hm_ready, leave findings "
+        "as hm_comment, and file work that is out of scope instead of doing it: it lands in triage for the human. "
+        "A task enqueued without an issue gets one."
+        + (" This server runs in the CHAT role: read-only views, the plan, pause/resume and briefs, the tracker, and "
            "hm_start_project / hm_start_lead; dispatching and merging are the lead's." if ROLE in ("chat", "advisor") else "")
+        + (f" This server runs in the WORKER role for an agent at work on task {TASK[:8]} in project {PROJECT}: you have "
+           "the tracker and mail only (read issues, comment, claim, file follow-ups, which go to triage); you cannot "
+           "dispatch or merge." if ROLE == "worker" else "")
     ),
 )
 
@@ -60,11 +71,14 @@ class HmError(_ToolError):  # type: ignore[valid-type,misc]
     """A failure the model should read: the daemon said no (and why), or it cannot be reached."""
 
 
-def tool(advisor: bool = False, chat_only: bool = False):
+def tool(advisor: bool = False, chat_only: bool = False, worker: bool = False):
     """Register a tool for the lead; with advisor=True also for the chat agent (which gets nothing else, apart from
-    the chat_only tools that are its alone)."""
+    the chat_only tools that are its alone); with worker=True also for an agent working on a task or in a session
+    (which gets only those: the tracker and mail, nothing that dispatches or merges)."""
     if chat_only:
         return mcp.tool() if ROLE == "chat" else (lambda fn: fn)
+    if ROLE == "worker":
+        return mcp.tool() if worker else (lambda fn: fn)
     if ROLE in ("advisor", "chat") and not advisor:
         return lambda fn: fn
     return mcp.tool()
@@ -213,16 +227,21 @@ def hm_add_tasks(project: str, tasks: list[dict[str, Any]]) -> dict[str, Any]:
     that agent is alive and has a free lane, otherwise it picks. Tasks run independently in their own worktree from the
     same base commit, so they must not depend on each other. The acceptance command runs in a clean container checkout
     (python 3.12+pytest, node 22, rust, C/C++; it must install its own dependencies, e.g. "npm ci && npm test").
-    Returns the task ids."""
+    Optional per task: "issue": "ORB-12" makes it a run of that issue (without it the task gets an issue of its own),
+    "specialist": "core/code-reviewer" has the agent work as that specialist from the catalog (hm_specialists).
+    Returns the task ids and the issue each one runs."""
     ids = []
+    issues: list[str | None] = []
     for t in tasks:
         spec = (t.get("spec") or "").strip()
         if not spec:
             continue
         r = _post("/tasks", {"project": project, "spec": spec, "acceptance": t.get("acceptance") or None,
-                             "agent": t.get("agent") or None, "origin": ORIGIN or None})
+                             "agent": t.get("agent") or None, "origin": ORIGIN or None,
+                             "issue": t.get("issue") or None, "specialist": t.get("specialist") or None})
         ids.append(r["id"])
-    return {"ids": ids, "count": len(ids)}
+        issues.append(r.get("issue"))
+    return {"ids": ids, "count": len(ids), "issues": issues}
 
 
 @tool()
@@ -324,9 +343,17 @@ def hm_wait(task_ids: list[str], timeout_seconds: int = 120, stop_on_attention: 
                         attention = True
                 else:
                     attention = True
-        if briefs or not pending or (attention and stop_on_attention) or time.time() >= deadline:
+        mail: list[dict[str, Any]] = []
+        for proj in sorted(projects):
+            for m in (_get("/mail", box=f"lead:{proj}", unread="true") or {}).get("mail", []):
+                mail.append({"id": m["id"], "from": m["sender"], "subject": m["subject"], "body": m["body"], "issue": m.get("issue"), "project": proj})
+        if mail:
+            _post("/mail/read", {"ids": [m["id"] for m in mail]})
+        if briefs or mail or not pending or (attention and stop_on_attention) or time.time() >= deadline:
             res = {"done": not pending, "needs_attention": attention, "timed_out": pending and time.time() >= deadline and not briefs,
                    "tasks": out}
+            if mail:
+                res["mail"] = mail
             if briefs:
                 res["briefs"] = briefs
                 res["note"] = "the chat agent briefed you for the human: read it, adjust the plan (hm_plan) and the swarm, then hm_resume(project)"
@@ -352,7 +379,8 @@ def hm_merge(task_id: str, acknowledge_untested: bool = False) -> dict[str, Any]
     """Merge a done task's branch into the project's current branch on the hub. Review hm_diff first. A task flagged
     `untested` (code changed without a test touched or run) is refused unless acknowledge_untested=True; prefer
     hm_retry asking for the test, and when you do acknowledge, tell the human why it is safe."""
-    return _req("POST", f"/tasks/{task_id}/merge", {}, timeout=180, acknowledge_untested="true" if acknowledge_untested else None)
+    return _req("POST", f"/tasks/{task_id}/merge", {}, timeout=180, acknowledge_untested="true" if acknowledge_untested else None,
+                by=ACTOR)
 
 
 @tool(advisor=True)
@@ -492,13 +520,16 @@ def hm_delete(task_id: str) -> dict[str, Any]:
 
 @tool()
 def hm_new_session(project: str, prompt: str, agent: str = "claude_code", permission_mode: str = "auto",
-                   acceptance: str | None = None, count: int = 1) -> dict[str, Any]:
+                   acceptance: str | None = None, count: int = 1, issue: str | None = None,
+                   specialist: str | None = None) -> dict[str, Any]:
     """Open interactive agent session(s) in their own tmux terminal on a worker machine. The human can watch and steer
     them in the TUI; so can you (hm_send / hm_approve / hm_deny / hm_answer / hm_finish). permission_mode:
     auto (low-risk actions approved automatically, risky ones and questions come to the inbox), acceptEdits, bypass.
-    count > 1 opens several copies of the same prompt (parallel attempts). Returns the session ids."""
+    count > 1 opens several copies of the same prompt (parallel attempts). `issue` makes it a run of that issue;
+    `specialist` has it work as a specialist from the catalog. Returns the session ids."""
     r = _post("/sessions", {"project": project, "spec": prompt, "agent": agent, "permission_mode": permission_mode,
-                            "acceptance": acceptance, "count": max(1, min(count, 12)), "origin": ORIGIN or None})
+                            "acceptance": acceptance, "count": max(1, min(count, 12)), "origin": ORIGIN or None,
+                            "issue": issue or None, "specialist": specialist or None})
     return {"ids": r.get("ids") or [r.get("id")]}
 
 
@@ -602,6 +633,295 @@ def hm_screen(session_id: str, lines: int = 40) -> str:
         if c.get("done_at"):
             return c.get("result") or "(empty screen)"
     return "(the session host did not answer in time)"
+
+
+# ── the tracker: issues, triage, goals, waves, pages, mail ────────────────
+
+_PRIO = {0: "none", 1: "urgent", 2: "high", 3: "medium", 4: "low"}
+
+
+def _issue_row(i: dict[str, Any]) -> dict[str, Any]:
+    out = {"key": i["key"], "title": i["title"], "status": i["status"], "priority": _PRIO.get(i.get("priority") or 0, "none"),
+           "project": i["project"]}
+    if i.get("labels"):
+        out["labels"] = i["labels"]
+    if i.get("delegate"):
+        out["delegate"] = i["delegate"]
+    if i.get("claimed_by"):
+        out["claimed_by"] = i["claimed_by"]
+    if i.get("blocked_by"):
+        out["blocked_by"] = [b["key"] for b in i["blocked_by"]]
+    if i.get("parent"):
+        out["parent"] = i["parent"]["key"]
+    if i.get("sub"):
+        out["sub_issues"] = f"{i['sub']['done']}/{i['sub']['total']} done"
+    if (i.get("runs") or {}).get("last"):
+        out["last_run"] = {"id": i["runs"]["last"]["id"], "state": i["runs"]["last"]["state"], "agent": i["runs"]["last"]["agent"]}
+    return out
+
+
+def _mailbox(project: str | None = None) -> str:
+    if ROLE in ("chat", "advisor"):
+        return "chat"
+    if ROLE == "worker":
+        return f"run:{TASK[:8]}" if TASK else "agent"
+    if not (project or PROJECT):
+        raise HmError("which project's lead are you? pass project")
+    return f"lead:{project or PROJECT}"
+
+
+@tool(advisor=True, worker=True)
+def hm_issues(project: str | None = None, status: str | None = None, q: str | None = None, label: str | None = None,
+              goal: str | None = None, wave: str | None = None, delegate: str | None = None, open_only: bool = True,
+              limit: int = 50) -> list[dict[str, Any]]:
+    """List issues, most urgent first. status: triage, backlog, todo, in_progress, in_review, done, canceled (several
+    with commas); without it, every open issue (open_only=False for closed ones too). q searches title, text and key;
+    wave is `active`, `none` or a wave number; goal is a goal id."""
+    f = {"project": project or (PROJECT or None), "status": status, "q": q, "label": label, "goal": goal, "wave": wave,
+         "delegate": delegate, "open": "1" if (open_only and not status) else None}
+    return [_issue_row(i) for i in (_get("/issues", limit=max(1, min(limit, 300)), **f) or {}).get("issues", [])]
+
+
+@tool(advisor=True, worker=True)
+def hm_issue(key: str) -> dict[str, Any]:
+    """One issue in full: its text, acceptance command, relations, sub-issues, runs and the comments on it."""
+    i = _get(f"/issues/{key}")
+    out = _issue_row(i)
+    out.update({"description": i.get("description") or "", "acceptance": i.get("acceptance"), "owner": i.get("owner"),
+                "specialist": i.get("specialist"), "estimate": i.get("estimate"), "goal": (i.get("goal") or {}).get("name"),
+                "wave": (i.get("wave") or {}).get("name"),
+                "relations": {k: [x["key"] for x in v] for k, v in (i.get("relations") or {}).items() if v},
+                "sub_issue_list": [{"key": c["key"], "title": c["title"], "status": c["status"]} for c in i.get("children") or []],
+                "runs": [{"id": r["id"], "kind": r["kind"], "state": r["state"], "agent": r["agent"], "merged": bool(r["merged_at"])}
+                         for r in i.get("run_list") or []],
+                "comments": [{"by": e["actor"], "at": e["ts"], "text": e["body"]} for e in i.get("events") or [] if e["kind"] == "comment"][-30:]})
+    return out
+
+
+@tool(advisor=True, worker=True)
+def hm_issue_create(project: str, title: str, description: str = "", priority: str = "none", labels: list[str] | None = None,
+                    parent: str | None = None, goal: str | None = None, blocks: list[str] | None = None,
+                    blocked_by: list[str] | None = None, acceptance: str | None = None, status: str | None = None,
+                    delegate: str | None = None, specialist: str | None = None, estimate: float | None = None) -> dict[str, Any]:
+    """File an issue. One issue is one piece of work that can be verified on its own; say what done looks like in the
+    description and give an `acceptance` shell command when there is one. `parent` makes it a sub-issue; `blocks` /
+    `blocked_by` are issue keys (an issue is not ready while something that blocks it is open). The lead's issues
+    start in Todo; an issue filed by an agent at work is a proposal and starts in Triage, where the human (or a
+    rule) accepts or declines it. priority: urgent, high, medium, low or none."""
+    i = _post("/issues", {"project": project or PROJECT, "title": title, "description": description, "priority": priority, "labels": labels,
+                          "parent": parent, "goal": goal, "blocks": blocks, "blocked_by": blocked_by, "acceptance": acceptance,
+                          "status": status if ROLE != "worker" else None, "delegate": delegate, "specialist": specialist, "estimate": estimate,
+                          "actor": ACTOR, "source": "plan" if ROLE == "lead" else "agent" if ROLE == "worker" else "chat"})
+    return _issue_row(i)
+
+
+@tool(advisor=True, worker=True)
+def hm_issue_update(key: str, title: str | None = None, description: str | None = None, status: str | None = None,
+                    priority: str | None = None, add_labels: list[str] | None = None, remove_labels: list[str] | None = None,
+                    parent: str | None = None, goal: str | None = None, milestone: str | None = None, wave: str | None = None,
+                    delegate: str | None = None, specialist: str | None = None, estimate: float | None = None,
+                    acceptance: str | None = None) -> dict[str, Any]:
+    """Change an issue; only what you pass changes. status: backlog, todo, in_progress, in_review, done, canceled
+    (an issue with runs follows them by itself: a live run is in progress, a verified one in review, a merged one
+    done). wave: `active`, `next`, a wave number or `none`. Use `none` to clear parent, goal, delegate or specialist."""
+    ch = {k: v for k, v in {"title": title, "description": description, "status": status, "priority": priority, "add_labels": add_labels,
+                            "remove_labels": remove_labels, "parent": parent, "goal": goal, "milestone": milestone, "wave": wave,
+                            "delegate": delegate, "specialist": specialist, "estimate": estimate, "acceptance": acceptance}.items() if v is not None}
+    if not ch:
+        raise HmError("nothing to change")
+    return _issue_row(_req("PATCH", f"/issues/{key}", {**ch, "actor": ACTOR}))
+
+
+@tool(advisor=True, worker=True)
+def hm_comment(key: str, body: str) -> dict[str, Any]:
+    """Comment on an issue: what you found, what you decided and why, what the next person must know. The human sees
+    agent comments in their inbox."""
+    return _post(f"/issues/{key}/comment", {"body": body, "actor": ACTOR})
+
+
+@tool(advisor=True, worker=True)
+def hm_link(key: str, other: str, kind: str = "blocks", remove: bool = False) -> dict[str, Any]:
+    """Relate two issues: `key` blocks `other`, `key` blocked_by `other`, related, or duplicate (`key` is closed as a
+    duplicate of `other`)."""
+    return _post(f"/issues/{key}/link", {"to": other, "kind": kind, "remove": remove, "actor": ACTOR})
+
+
+@tool(advisor=True, worker=True)
+def hm_ready(project: str | None = None, limit: int = 10, include_backlog: bool = False) -> list[dict[str, Any]]:
+    """The issues that can be worked on now: accepted, nothing open blocks them, nobody has claimed them and no run
+    is in flight; the most urgent first. This is the queue to plan from."""
+    return [_issue_row(i) for i in (_get("/issues/ready", project=project or (PROJECT or None), limit=limit,
+                                         include_backlog="true" if include_backlog else None) or {}).get("issues", [])]
+
+
+@tool(advisor=True, worker=True)
+def hm_claim(key: str) -> dict[str, Any]:
+    """Take an issue for yourself. It moves to In progress and nobody else can claim it; if someone already has, you
+    are told who. An agent at work that claims an issue makes its current run a run of that issue."""
+    return _issue_row(_post(f"/issues/{key}/claim", {"actor": ACTOR, "task": TASK or None}))
+
+
+@tool(advisor=True, worker=True)
+def hm_release(key: str, note: str = "") -> dict[str, Any]:
+    """Give a claimed issue back (it returns to Todo), with a note on why."""
+    return _issue_row(_post(f"/issues/{key}/release", {"actor": ACTOR, "note": note}))
+
+
+@tool()
+def hm_delegate(key: str, agent: str | None = None, interactive: bool = False, specialist: str | None = None,
+                note: str = "") -> dict[str, Any]:
+    """Give an issue to an agent: starts a run whose brief is the issue (title, text, acceptance, recent comments).
+    agent: an agent id or harness (the router picks when you name none). interactive=True opens it as a session in
+    its own terminal. specialist: a catalog specialist to work as (hm_specialists). Returns the run's id for hm_wait."""
+    return _post(f"/issues/{key}/start", {"agent": agent, "interactive": interactive, "specialist": specialist, "note": note, "actor": ACTOR})
+
+
+@tool(advisor=True)
+def hm_triage_list(project: str | None = None) -> list[dict[str, Any]]:
+    """What waits in triage: work that agents filed or deferred and nobody has accepted yet."""
+    return [{**_issue_row(i), "filed_by": i.get("created_by"), "source": i.get("source"), "text": (i.get("description") or "")[:400]}
+            for i in (_get("/issues", project=project, status="triage") or {}).get("issues", [])]
+
+
+@tool(advisor=True)
+def hm_triage(key: str, action: str, status: str | None = None, priority: str | None = None, of: str | None = None,
+              reason: str = "", hours: float | None = None) -> dict[str, Any]:
+    """Decide a triage issue: accept (into `status`: backlog or todo), decline (with a reason), duplicate (`of` the
+    issue it repeats) or snooze (for `hours`). Do this for the human only when they asked you to or a standing rule
+    covers it; otherwise leave triage to them."""
+    return _issue_row(_post(f"/issues/{key}/triage", {"action": action, "status": status, "priority": priority, "of": of, "reason": reason,
+                                                      "hours": hours, "actor": ACTOR}))
+
+
+@tool(advisor=True, worker=True)
+def hm_goals(project: str | None = None) -> list[dict[str, Any]]:
+    """The goals of a project: bodies of work with a brief, milestones and progress."""
+    return [{"id": g["id"], "name": g["name"], "project": g["project"], "status": g["status"], "health": g.get("health"),
+             "summary": g.get("summary"), "target_date": g.get("target_date"), "progress": g.get("progress"),
+             "milestones": [{"id": m["id"], "name": m["name"], "progress": m.get("progress")} for m in g.get("milestones") or []]}
+            for g in (_get("/goals", project=project or (PROJECT or None)) or {}).get("goals", [])]
+
+
+@tool(advisor=True, worker=True)
+def hm_goal(goal_id: str) -> dict[str, Any]:
+    """One goal in full: its brief, milestones, status updates, pages and issues."""
+    g = _get(f"/goals/{goal_id}")
+    return {"id": g["id"], "name": g["name"], "project": g["project"], "status": g["status"], "health": g.get("health"),
+            "summary": g.get("summary"), "brief": g.get("description"), "target_date": g.get("target_date"), "progress": g.get("progress"),
+            "milestones": g.get("milestones"), "updates": [{"by": u["actor"], "at": u["ts"], "health": u["health"], "text": u["body"]} for u in (g.get("updates") or [])[:10]],
+            "pages": g.get("pages"), "issues": [_issue_row(i) for i in g.get("issues") or []]}
+
+
+@tool(advisor=True)
+def hm_goal_create(project: str, name: str, summary: str = "", brief: str = "", milestones: list[str] | None = None,
+                   target_date: str | None = None, status: str = "planned") -> dict[str, Any]:
+    """Create a goal: a body of work larger than one issue. `brief` is its description (what and why, what is out of
+    scope); `milestones` are names of the stages it goes through; target_date is YYYY-MM-DD."""
+    g = _post("/goals", {"project": project, "name": name, "summary": summary, "description": brief, "milestones": milestones,
+                         "target_date": target_date, "status": status, "actor": ACTOR})
+    return {"id": g["id"], "name": g["name"], "milestones": g.get("milestones")}
+
+
+@tool(advisor=True)
+def hm_goal_update(goal_id: str, name: str | None = None, summary: str | None = None, brief: str | None = None,
+                   status: str | None = None, milestones: list[str] | None = None, target_date: str | None = None) -> dict[str, Any]:
+    """Change a goal. status: planned, started, paused, completed, canceled. `milestones` replaces the list (a
+    milestone that keeps its name keeps its issues)."""
+    ch = {k: v for k, v in {"name": name, "summary": summary, "description": brief, "status": status, "milestones": milestones,
+                            "target_date": target_date}.items() if v is not None}
+    g = _req("PATCH", f"/goals/{goal_id}", {**ch, "actor": ACTOR})
+    return {"id": g["id"], "name": g["name"], "status": g["status"], "milestones": g.get("milestones")}
+
+
+@tool(advisor=True)
+def hm_goal_post(goal_id: str, text: str, health: str | None = None) -> dict[str, Any]:
+    """Post a status update on a goal: a few lines on where it stands and what is next. health: on_track, at_risk or
+    off_track. The human sees it in their inbox."""
+    g = _post(f"/goals/{goal_id}/updates", {"body": text, "health": health, "actor": ACTOR})
+    return {"ok": True, "goal": g["name"], "health": g.get("health")}
+
+
+@tool(advisor=True, worker=True)
+def hm_waves(project: str | None = None) -> list[dict[str, Any]]:
+    """A project's waves (time boxes): which is active, what each holds. What a wave does not finish rolls into the next."""
+    return [{"id": w["id"], "number": w["number"], "name": w["name"], "status": w["status"], "starts_at": w["starts_at"],
+             "ends_at": w["ends_at"], "progress": w.get("progress")} for w in (_get("/waves", project=project or PROJECT) or {}).get("waves", [])]
+
+
+@tool(advisor=True)
+def hm_wave_create(project: str, days: float = 7, name: str | None = None) -> dict[str, Any]:
+    """Start a wave of `days` days when the last one ends (now, when there is none). Put issues in it with
+    hm_issue_update(wave="active" | "next" | its number)."""
+    w = _post("/waves", {"project": project, "days": days, "name": name})
+    return {"id": w["id"], "number": w["number"], "name": w["name"], "status": w["status"]}
+
+
+@tool(advisor=True, worker=True)
+def hm_pages(project: str | None = None) -> list[dict[str, Any]]:
+    """The pages of a project: briefs, decisions and notes kept next to its issues."""
+    return (_get("/pages", project=project or PROJECT) or {}).get("pages", [])
+
+
+@tool(advisor=True, worker=True)
+def hm_page(page: str, project: str | None = None) -> dict[str, Any]:
+    """Read a page by id or by title."""
+    p = _get(f"/pages/{page}", project=project or (PROJECT or None))
+    return {"id": p["id"], "title": p["title"], "body": p["body"], "updated_by": p.get("updated_by"), "updated_at": p.get("updated_at")}
+
+
+@tool(advisor=True, worker=True)
+def hm_page_write(project: str, title: str, body: str, goal: str | None = None) -> dict[str, Any]:
+    """Write a page (markdown): creates it, or replaces the one with this title. For decisions and context that
+    outlive one issue."""
+    p = _post("/pages", {"project": project or PROJECT, "title": title, "body": body, "goal": goal, "actor": ACTOR})
+    return {"id": p["id"], "title": p["title"]}
+
+
+@tool(advisor=True, worker=True)
+def hm_mail(to: str, subject: str, body: str = "", project: str | None = None, issue: str | None = None) -> dict[str, Any]:
+    """Send a message. to: `you` (the human: it shows in their inbox), `lead` (the project's lead: it reads it the
+    next time it waits), `chat`, or `run:<task id>` for an agent at work. Keep it to what the reader must do or know."""
+    sender = _mailbox(project) if ROLE != "lead" or (project or PROJECT) else "lead"
+    return _post("/mail", {"to": to, "subject": subject, "body": body, "project": project or (PROJECT or None), "issue": issue, "sender": sender})
+
+
+@tool(advisor=True, worker=True)
+def hm_mail_read(project: str | None = None, unread_only: bool = True, mark_read: bool = True) -> list[dict[str, Any]]:
+    """Read your mail (a lead passes its project)."""
+    box = _mailbox(project)
+    rows = (_get("/mail", box=box, unread="true" if unread_only else None) or {}).get("mail", [])
+    if mark_read and rows:
+        _post("/mail/read", {"ids": [m["id"] for m in rows if m.get("unread")]})
+    return [{"id": m["id"], "from": m["sender"], "subject": m["subject"], "body": m["body"], "issue": m.get("issue"), "at": m["created_at"]} for m in rows]
+
+
+@tool(advisor=True)
+def hm_reviews(project: str | None = None) -> list[dict[str, Any]]:
+    """Runs that passed their check and wait to be merged or sent back."""
+    return [{"task": r["id"], "issue": (r.get("issue") or {}).get("key"), "title": (r.get("issue") or {}).get("title") or r["spec"][:100],
+             "agent": r["agent"], "branch": r["branch"], "diff_stat": r.get("diff_stat"), "untested": r.get("untested")}
+            for r in (_get("/reviews", project=project) or {}).get("reviews", [])]
+
+
+@tool(advisor=True)
+def hm_specialists(role: str | None = None, q: str | None = None, project: str | None = None) -> list[dict[str, Any]]:
+    """The catalog's specialists: ready-made role cards with skills (a code reviewer, a test engineer, a security
+    reviewer, a product manager …). Each says which pack it is in and whether that pack is turned on; only
+    specialists of a pack that is on can be used. role filters by kind of work (review, testing, security, planning,
+    architecture, frontend, backend, docs, devops, data, product)."""
+    return (_get("/catalog/specialists", role=role, q=q, project=project) or {}).get("specialists", [])
+
+
+@tool()
+def hm_staffing(project: str, role: str, need: str = "", request_id: str | None = None) -> dict[str, Any]:
+    """Ask who should do a kind of work in this project when no agent you have is suited to it: a specialist from
+    the catalog on one of the connected agents, an agent of the human's own, or nobody. If the human already chose
+    for this project and role, you get that choice at once; otherwise they are asked (it shows in their inbox) and
+    you get `asked` with a request_id: carry on with other work, and call again with request_id (the answer also
+    arrives as a brief in hm_wait). role is the kind of work: review, testing, security, planning, docs …"""
+    if request_id:
+        return _get(f"/staffing/{request_id}")
+    return _post("/staffing", {"project": project, "role": role, "need": need, "asked_by": ACTOR})
 
 
 def main() -> None:

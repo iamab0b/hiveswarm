@@ -1,0 +1,60 @@
+title = "Languages"
+description = "Reviewers and build fixers that know one language well: Python, TypeScript, React, Go, Rust, Java, C++."
+source = "https://github.com/affaan-m/ECC"
+license = "MIT"
+revision = "4adeee6732a12d1540f49a4d50a38ce8c97f9a53"
+notice = "Role cards and skills from ECC by Affaan Mustafa, MIT license, copied unchanged; see LICENSE in this folder."
+
+[specialists.python-reviewer]
+roles = ["review", "backend"]
+skills = ["python-patterns", "python-testing"]
+harness = "claude_code"
+model = "sonnet"
+
+[specialists.typescript-reviewer]
+roles = ["review", "frontend", "backend"]
+skills = ["typescript-patterns"]
+harness = "claude_code"
+model = "sonnet"
+
+[specialists.react-reviewer]
+roles = ["review", "frontend"]
+skills = ["react-patterns", "react-testing"]
+harness = "claude_code"
+model = "sonnet"
+
+[specialists.go-reviewer]
+roles = ["review", "backend"]
+skills = ["golang-patterns", "golang-testing"]
+harness = "claude_code"
+model = "sonnet"
+
+[specialists.go-build-resolver]
+roles = ["build"]
+skills = ["golang-patterns"]
+harness = "claude_code"
+model = "sonnet"
+
+[specialists.rust-reviewer]
+roles = ["review", "backend"]
+skills = ["rust-patterns", "rust-testing"]
+harness = "claude_code"
+model = "sonnet"
+
+[specialists.rust-build-resolver]
+roles = ["build"]
+skills = ["rust-patterns"]
+harness = "claude_code"
+model = "sonnet"
+
+[specialists.java-reviewer]
+roles = ["review", "backend"]
+skills = ["java-coding-standards"]
+harness = "claude_code"
+model = "sonnet"
+
+[specialists.cpp-reviewer]
+roles = ["review"]
+skills = ["cpp-coding-standards", "cpp-testing"]
+harness = "claude_code"
+model = "sonnet"

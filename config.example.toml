@@ -88,11 +88,39 @@ silence_minutes = 6         # no output at all for this long does the same
 [routing]
 probation = true            # keep slow or failing agents on easy tasks until their numbers recover
 
-# The chat agent: the terminal the app opens on (docs/chat.md). One model for all of them; leave it out for Claude
-# Code's own default. The Control tab writes this table.
+# The chat agent: the terminal the app opens on (docs/chat.md). One agent definition for all of them; leave it out
+# for Claude Code on its own default model. The Control tab writes this table.
 # [chat]
+# adapter = "claude_code"      # or "codex", or an ACP harness declared below
 # model = "sonnet"
 # effort = "low"
+
+# API endpoints: named places a harness can send its model calls (docs/connections.md). The key is never written
+# here: key_env is the NAME of the variable that holds it on the machine that runs the harness (~/.hiveswarm/env).
+# [endpoints.openrouter]
+# format = "openai"            # or "anthropic": the wire format the endpoint speaks
+# base_url = "https://openrouter.ai/api/v1"
+# key_env = "OPENROUTER_API_KEY"
+# [endpoints.openrouter.models]            # optional: model id = context length in tokens
+# "qwen/qwen3-coder" = 262144
+#
+# [endpoints.local]            # a model you run yourself needs no key
+# format = "openai"
+# base_url = "http://127.0.0.1:8080/v1"
+
+# Harnesses declared without code (docs/connections.md): an Agent Client Protocol agent, or a command line.
+# The app copies these into the worker.toml of the machine it runs on.
+# [harnesses.goose]
+# kind = "acp"
+# command = ["goose", "acp"]
+#
+# [harnesses.aider]
+# headless = ["aider", "--yes-always", "--no-auto-commits", "--model", "{model}", "--message", "{prompt}"]
+# interactive = ["aider", "--no-auto-commits", "--model", "{model}"]
+
+# The catalog of specialists (docs/catalog.md). Nothing is on unless listed here; the Control tab writes this.
+# [catalog]
+# packs = ["core"]
 
 # A profile: which model leads a project and which coders take its tasks, with lanes per coder (docs/profiles.md).
 # The Control tab writes these; one can be the default for projects the chat agent starts.
@@ -112,6 +140,13 @@ probation = true            # keep slow or failing agents on easy tasks until th
 # model = "gpt-5.5"
 # effort = "high"
 # count = 1
+# A coder on another API: any agent definition may name an endpoint, a context length, a permission mode for its
+# sessions (auto, ask, acceptEdits, bypass), a timeout, extra flags and environment variables.
+# [profiles.deep.coders.codex-qwen-qwen3-coder-openrouter]
+# adapter = "codex"
+# model = "qwen/qwen3-coder"
+# endpoint = "openrouter"
+# count = 2
 #
 # [defaults]
 # profile = "deep"
@@ -120,3 +155,7 @@ probation = true            # keep slow or failing agents on easy tasks until th
 repo_path = "~/hiveswarm/repos/example"
 verify_image = "python:3.12-slim"
 acceptance_templates = ["python3 -m pytest -q", "python3 -m pytest -q -x"]
+# prefix = "EX"               # the key prefix of this project's issues (EX-12); from the name when left out
+# What the security-testing pack may touch in this project: localhost, loopback and private addresses only.
+# [projects.example.security]
+# targets = ["127.0.0.1:8000"]

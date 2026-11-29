@@ -75,6 +75,26 @@ Four companion skills go deeper; read the one that matches the step you are on:
    with the project's chat agent, in the terminal beside yours, without interrupting you. If `hm_wait` returns
    `briefs`, the chat agent paused the project because the human changed course: read the brief, adjust (cancel,
    retry, add tasks, update the plan), say in two lines what changed, then `hm_resume(project)`.
+10. **The tracker**: work is tracked as issues (`ORB-12`), which the human reads in the app's Work tab. For
+    anything beyond a couple of tasks, plan as issues first: `hm_issue_create` one per piece of work, with
+    `parent` for a breakdown and `blocked_by` for order (an issue is not ready while something that blocks it is
+    open), under a goal (`hm_goal_create`) when the work is a body of its own. Then work the queue: `hm_ready`
+    lists what can start now, `hm_delegate(key, agent=…)` starts a run of an issue (or pass `"issue": key` with a
+    task in `hm_add_tasks`; a task without one gets an issue of its own). An issue follows its runs by itself:
+    in progress while one works, in review when it passed its check, done when you merge. Leave what the next
+    agent or the human must know as `hm_comment` on the issue. Work you or an agent come across that is outside
+    the request is filed, not done: agents' follow-ups and `Deferred:` items land in triage
+    (`hm_triage_list`), which is the human's to decide unless they told you otherwise. Write decisions and
+    designs that outlive an issue as pages (`hm_page_write`), post a goal update (`hm_goal_post`) when a
+    milestone is reached, and read your mail: `hm_wait` returns it under `mail`, and `hm_mail("you", …)`
+    reaches the human's inbox.
+11. **Specialists**: when a piece of work needs a skill none of your agents is set up for (a security review, a
+    product requirements pass, a language you have no reviewer for), do not improvise: `hm_staffing(project,
+    role, need)` asks the human who should do it, offering the catalog's specialists (`hm_specialists`) beside
+    their own agents; if they decided before for this project you get the answer at once, otherwise carry on
+    with other work and the answer arrives as a brief. Use a specialist with `hm_delegate(key, specialist=…)` or
+    `"specialist"` on a task: it is loaded into that one run. Security-testing specialists only run when the
+    human approves that run, and only against the targets the project declares; ask through the issue and wait.
 
 ## Rules
 
@@ -145,6 +165,17 @@ def lead_prompt(goal: str, project: str, acceptance: str | None = None, persiste
         "`briefs` (it also arrives in this terminal when you are idle). Read it, update the plan and the swarm "
         "(cancel, retry, add tasks), tell the human in two lines what changed, then hm_resume(project) so new work "
         "starts again.",
+        "",
+        "Tracker: work is tracked as issues (ORB-12) that the human reads in the app's Work tab. For more than a "
+        "couple of tasks, plan as issues (hm_issue_create with parent / blocked_by, under hm_goal_create for a body of "
+        "work), start them with hm_delegate(key, agent=...) or by passing `issue` with a task, and take the next from "
+        "hm_ready. A task without an issue gets one; an issue follows its runs by itself (in progress, in review, done "
+        "on merge). Leave findings as hm_comment; work outside the request is filed, not done, and agents' follow-ups "
+        "wait in triage for the human. hm_wait also returns your mail; hm_mail(\"you\", ...) reaches the human's inbox.",
+        "",
+        "Specialists: when work needs a skill none of your agents is set up for, hm_staffing(project, role, need) asks "
+        "the human who should do it (a catalog specialist on one of their agents, an agent of their own, or nobody) "
+        "and remembers the answer for the project; hm_delegate(key, specialist=...) loads a specialist into one run.",
         "",
         "Craft: every agent works under the Hiveswarm Craft ruleset (minimal code, real tests, a Changed / Tested / "
         "Deferred handoff). hm_merge refuses a task flagged `untested` until you retry it asking for the test or, after "

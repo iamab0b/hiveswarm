@@ -15,6 +15,7 @@ log = logging.getLogger("hiveswarm.sessions")
 
 HOME = "_home"  # the workspace of a chat agent that belongs to no project yet; never a real project name
 CHAT_PROFILE = "_chat"  # the `profile` marker of the chat agent a worker registers by itself
+SIDE = ("chat", "shell")  # session roles with no repository, no branch and no verdict: a chat agent, a plain shell
 
 
 
@@ -24,7 +25,7 @@ def chat_agent_id(host: str) -> str:
     return f"chat-{slug}" if slug else "chat"
 
 
-PERMISSION_MODES = ("auto", "acceptEdits", "bypass")
+PERMISSION_MODES = ("auto", "acceptEdits", "bypass", "ask")  # ask: nothing is approved for you
 TURNS = ("starting", "working", "waiting", "idle", "exited")
 ATTENTION_KINDS = ("permission", "question", "usage_limit", "input", "failed", "handoff")
 
@@ -77,18 +78,28 @@ def update(tid: str, **fields: Any) -> dict[str, Any] | None:
     s = get(tid)
     if s is None:
         return None
+    before = s.get("attention")
     s.update(fields)
     s["last_event_at"] = db.now()
     put(tid, s)
+    if "attention" in fields and (fields["attention"] or before) and s.get("role") not in SIDE:
+        try:  # your inbox follows what needs you
+            from . import tracker
+            t = db.task_get(tid)
+            tracker.attention(tid, t["project"] if t else "", fields["attention"], s.get("agent"))
+        except Exception as e:
+            log.debug("inbox not updated for %s: %s", tid, e)
     return s
 
 
 def create(project: str, spec: str, acceptance: str | None, repo_path: str, base_ref: str,
            agent: str, permission_mode: str = "auto", name: str | None = None, lead: bool = False,
            origin: str | None = None, persistent: bool = False, role: str | None = None,
-           model: str | None = None, effort: str | None = None) -> str:
-    """Create a session task. `role="chat"` makes it a chat agent's session: it has no repository and nothing to
-    classify, so it is ready to route at once."""
+           model: str | None = None, effort: str | None = None, definition: dict[str, Any] | None = None,
+           specialist: str | None = None, scope: list[str] | None = None) -> str:
+    """Create a session task. `role="chat"` makes it a chat agent's session and `role="shell"` a plain shell: neither
+    has a repository or anything to classify, so it is ready to route at once. `definition` is the agent definition
+    the session runs with when that is not simply its agent table (the chat agent's, set on the hub)."""
     if permission_mode not in PERMISSION_MODES:
         raise ValueError(f"permission_mode must be one of {PERMISSION_MODES}")
     tid = db.task_insert(project, spec, acceptance, repo_path, base_ref)
@@ -97,12 +108,19 @@ def create(project: str, spec: str, acceptance: str | None, repo_path: str, base
               "name": name or f"hm-{tid[:8]}", "started_at": None, "lead": bool(lead), "persistent": bool(persistent)})
     if role:
         s.update({"role": role, "model": model, "effort": effort})
-    state = "classified" if role == "chat" else "pending"
+    if definition:
+        s["definition"] = definition
+    if specialist:
+        s["specialist"] = specialist
+    if scope is not None:
+        s["scope"] = list(scope)
+    state = "classified" if role in SIDE else "pending"
     db.run("UPDATE tasks SET kind = 'session', session = ?, max_attempts = 1, state = ? WHERE id = ?", json.dumps(s), state, tid)
     first = (spec.strip().splitlines() or [""])[0][:120]
     by = f" by {origin}" if origin else ""
-    if role == "chat":
-        db.log_append(tid, "daemon", f"chat agent requested on {agent}" + (f" for {project}" if project != HOME else "") + by)
+    if role in SIDE:
+        what = "chat agent" if role == "chat" else "shell"
+        db.log_append(tid, "daemon", f"{what} requested on {agent}" + (f" for {project}" if project != HOME else "") + by)
         return tid
     what = ("standing lead" if persistent else "lead session") if lead else "session"
     db.log_append(tid, "daemon", f"{what} requested for {agent} ({permission_mode}) in {project}{by}: {first}")
@@ -186,6 +204,8 @@ def auto_approve_allowed(agent: str, permission_mode: str, risk: str) -> bool:
     cfg = load()
     if permission_mode == "bypass":
         return True
+    if permission_mode == "ask":
+        return False
     threshold = cfg.get("sessions.auto_approve_max_risk", "low")
     order = {"low": 0, "medium": 1, "high": 2}
     return order.get(risk, 2) <= order.get(threshold, 0)
@@ -349,14 +369,14 @@ def find_lead(project: str, include_ended: bool = False) -> dict[str, Any] | Non
     return None
 
 
-def _chat_rows(where: str, *params: Any) -> list[dict[str, Any]]:
+def _chat_rows(where: str, *params: Any, roles: tuple[str, ...] = ("chat",)) -> list[dict[str, Any]]:
     out = []
     for r in db.all_(f"SELECT * FROM tasks WHERE kind = 'session' AND {where} ORDER BY created_at DESC", *params):
         try:
             s = json.loads(r["session"] or "{}")
         except Exception:
             continue
-        if s.get("role") == "chat":
+        if s.get("role") in roles:
             d = dict(r)
             d["session"] = {**default_session(), **s}
             out.append(d)
@@ -382,3 +402,15 @@ def chats_live(agent: str | None = None) -> int:
     """How many chat agents are running or about to (on one agent table, or everywhere)."""
     rows = _chat_rows("state NOT IN ('done','failed','abandoned')")
     return sum(1 for r in rows if agent is None or r["session"].get("agent") == agent)
+
+
+def side_live(agent: str | None = None) -> int:
+    """How many chat agents and shells are running or about to (on one agent table, or everywhere): the lanes the
+    machine's implicit agent needs."""
+    rows = _chat_rows("state NOT IN ('done','failed','abandoned')", roles=SIDE)
+    return sum(1 for r in rows if agent is None or r["session"].get("agent") == agent)
+
+
+def shells(project: str) -> list[dict[str, Any]]:
+    """The plain shells open in a project's workspace (HOME for the ones in no project), newest first."""
+    return _chat_rows("project = ? AND state NOT IN ('done','failed','abandoned')", project, roles=("shell",))

@@ -61,6 +61,28 @@ adapter = "opencode"
 enabled = false
 
 # The chat agent (docs/chat.md) needs no table: a worker with tmux and a Claude Code table registers `chat-<host>` by itself,
-# with the sign-in and settings of [agents.claude_code], and the hub sizes its lanes. Uncomment to turn it off here.
+# with the sign-in and settings of [agents.claude_code], and the hub sizes its lanes. Shell tiles run there too.
+# Uncomment to turn it off here.
 # [chat]
 # enabled = false
+
+# An agent on another API: base_url, api_format ("openai" or "anthropic") and key_env (the NAME of the variable
+# that holds the key, set in ~/.hiveswarm/env on this machine). A profile writes these from the hub's [endpoints.*].
+# [agents.codex_openrouter]
+# adapter = "codex"
+# model = "qwen/qwen3-coder"
+# base_url = "https://openrouter.ai/api/v1"
+# api_format = "openai"
+# key_env = "OPENROUTER_API_KEY"
+# context = 262144              # tokens; the router skips a task that cannot fit
+# concurrency = 2
+
+# Harnesses declared without code (docs/connections.md). On the machine the app runs on, the app copies the hub's
+# here (managed = true); on any other worker, declare them yourself.
+# [harnesses.goose]
+# kind = "acp"
+# command = ["goose", "acp"]
+#
+# [agents.goose]
+# adapter = "goose"
+# concurrency = 1

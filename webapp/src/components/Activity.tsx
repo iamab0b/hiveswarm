@@ -74,7 +74,7 @@ export function HistoryTable() {
                   <td className="px-3 py-1"><span className="inline-flex items-center gap-1.5"><TaskKindIcon t={t} /><span className="h-1.5 w-1.5 rounded-full" style={{ background: agentColor(taskAgent(t)) }} />{taskAgent(t) ? agentLabel(taskAgent(t)) : <span className="text-dim">—</span>}</span></td>
                   <td className="px-3 py-1 text-muted">{t.project}</td>
                   <td className="num px-3 py-1 text-right text-dim">{age(t.updated_at, now)}</td>
-                  <td className="max-w-[460px] truncate px-3 py-1">{roleOf(t) === "chat" ? "chat agent" : roleOf(t) === "lead" ? "lead" : firstLine(t.spec, 120)}</td>
+                  <td className="max-w-[460px] truncate px-3 py-1">{roleOf(t) === "chat" ? "chat agent" : roleOf(t) === "shell" ? "shell" : roleOf(t) === "lead" ? "lead" : firstLine(t.spec, 120)}</td>
                 </tr>
               ))}
             </tbody>

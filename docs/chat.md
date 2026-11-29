@@ -1,6 +1,6 @@
 # The chat agent
 
-The terminal the app opens on. It is a real Claude Code session, so everything you know about Claude Code's own interface applies, with the `hiveswarm` MCP server in its **chat role**: it reads the swarm, keeps the plan, pauses a project and briefs its lead, and starts projects. It never edits code and never dispatches a task; the lead does that.
+The terminal the app opens on. By default it is a real Claude Code session, so everything you know about Claude Code's own interface applies; it can also run on Codex or an ACP agent ([below](#the-model)). It has the `hiveswarm` MCP server in its **chat role**: it reads the swarm, keeps the plan, pauses a project and briefs its lead, and starts projects. It never edits code and never dispatches a task; the lead does that.
 
 ## At Home: just a chat
 
@@ -34,13 +34,16 @@ A project's chat agent persists. Close its tile, or exit Claude Code in it, and 
 
 ## The model
 
-One setting for every chat agent, on the Control tab under Profiles: model and effort for Claude Code. It is not part of a profile because a chat agent exists before any project does. It applies to chat agents opened from then on. In `config.toml` on the hub:
+One agent definition for every chat agent, on the Control tab under Profiles: harness, model and effort, and behind *more* an API endpoint and the rest ([connections.md](connections.md#agent-definitions)). It is not part of a profile because a chat agent exists before any project does. It applies to chat agents opened from then on. In `config.toml` on the hub:
 
 ```toml
 [chat]
+adapter = "claude_code"
 model = "sonnet"
 effort = "low"
 ```
+
+The harness is Claude Code, Codex or an ACP harness you declared. On Claude Code the chat agent has Claude Code's file-reading and web tools with `Bash`, `Edit` and `Write` removed. On Codex it runs in Codex's read-only sandbox. On an ACP agent it runs read-only: a tool call that would write, delete, move or execute is declined before it runs. A project's chat agent comes back with its conversation on Claude Code and on ACP agents that can load a session; on Codex it comes back as a new conversation.
 
 ## Where it runs
 
@@ -58,6 +61,8 @@ Its terminal is real only on the machine the app runs on. From another machine a
 ## Tools of the chat role
 
 Read-only views: `hm_status`, `hm_projects`, `hm_agents`, `hm_stats`, `hm_live`, `hm_list`, `hm_get`, `hm_tail`, `hm_feed`, `hm_diff`, `hm_deferred`, `hm_sessions`, `hm_inbox`, `hm_directives`, `hm_screen`, `hm_profiles`, `hm_plan_get`, `hm_recall`. Steering: `hm_plan`, `hm_pause`, `hm_resume`, `hm_brief`, `hm_remember`. Its own: `hm_start_project`, `hm_start_lead`.
+
+The tracker ([work.md](work.md)): it reads everything (`hm_issues`, `hm_issue`, `hm_ready`, `hm_triage_list`, `hm_goals`, `hm_goal`, `hm_waves`, `hm_pages`, `hm_page`, `hm_reviews`, `hm_mail`, `hm_specialists`), and on your word files and edits issues, comments, links, writes pages and goal updates, sends mail and triages (`hm_issue_create`, `hm_issue_update`, `hm_comment`, `hm_link`, `hm_triage`, `hm_page_write`, `hm_goal_post`, …). What it files for you goes to the backlog. It cannot start a run (`hm_delegate`) or merge; those are the lead's and yours.
 
 To give your own Claude Code the same role outside the app:
 

@@ -5,7 +5,7 @@ import threading
 import traceback
 from typing import Any
 
-from .. import advisor, db, memory, perf, rulesets, sessions, worktree
+from .. import advisor, db, memory, perf, rulesets, sessions, tracker, worktree
 from ..classify import classify_task, diff_band
 from ..config import load, load_current
 from ..router import roundrobin as router
@@ -87,7 +87,7 @@ def _route_session(task: Any, lease: int) -> bool:
         if fresh is None or fresh["state"] != "classified":
             return False
         db.task_assign(task["id"], agent, lease)
-    db.log_append(task["id"], "daemon", f"routed to {agent}" + (" (chat agent)" if s.get("role") == "chat" else " (interactive session)"))
+    db.log_append(task["id"], "daemon", f"routed to {agent}" + ({"chat": " (chat agent)", "shell": " (shell)"}.get(s.get("role") or "", " (interactive session)")))
     return True
 
 
@@ -199,6 +199,12 @@ def _read_handoff(task: Any, aid: str, agent: str, stat: str | None, passed: boo
         if handoff["deferred"]:
             ids = db.deferred_add(task["project"], task["id"], aid, agent, handoff["deferred"])
             db.log_append(task["id"], "daemon", f"deferred ({len(ids)}): " + " | ".join(handoff["deferred"][:5]))
+            try:
+                keys = tracker.deferred(task["project"], task["id"], agent, handoff["deferred"])
+                if keys:
+                    db.log_append(task["id"], "daemon", "filed in triage: " + ", ".join(keys))
+            except Exception as e:
+                log.warning("could not file deferred work of %s in triage: %s", task["id"], e)
         reason = rulesets.untested_reason(task["acceptance"], stat, handoff)
         out["untested"] = 1 if reason else 0
         if reason:
@@ -273,6 +279,10 @@ def loop(stop: threading.Event) -> None:
                 log.warning("task %s was never claimed; requeued", tid)
             _classify_pending()
             _watch_stalls()
+            try:
+                tracker.reconcile()
+            except Exception as e:
+                log.warning("tracker reconcile failed: %s", e)
             routed = False
             paused = advisor.paused_projects()
             for task in db.task_classified_queue():

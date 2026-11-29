@@ -2,7 +2,7 @@
 
 ## The lead
 
-The chat agent starts a project's lead when you give it a brief ([chat.md](chat.md)); `hm lead <project> "<what you want>"` and the *Start the lead* button in a project's workspace do the same. The lead is a persistent Claude Code session on a worker with two things a normal session does not have: the `hiveswarm` MCP server, and the `hiveswarm-lead` skill plus four companions installed into its Claude config directory. It runs in a read-only worktree of the project and never edits code itself: every change, even a one-line fix, goes through the swarm so it is verified and lands as a branch.
+The chat agent starts a project's lead when you give it a brief ([chat.md](chat.md)); `hm lead <project> "<what you want>"` and the *Start the lead* button in a project's workspace do the same. The lead is a persistent session on a worker (Claude Code by default; a profile can put it on Codex or an ACP agent) with two things a normal session does not have: the `hiveswarm` MCP server, and the `hiveswarm-lead` skill plus four companions installed into its Claude config directory. It runs in a read-only worktree of the project and never edits code itself: every change, even a one-line fix, goes through the swarm so it is verified and lands as a branch.
 
 Which agent the lead runs on, and which agents its tasks go to, is the project's **profile** when it has one ([profiles.md](profiles.md)): the session starts on the profile's lead agent (`<profile>-lead`, with the model and effort the profile names), `hm_advise` reports the profile and scores only its coders, and the lead keeps its dispatching inside them. A project's settings on the Control tab show the profile with the lane count of each coder, which is the one thing about it you can still change once the project has started.
 
@@ -17,6 +17,8 @@ Its loop, from the skill:
 5. **Wait** — `hm_wait` until something needs attention, then `hm_inbox`: answer what the goal answers, approve low-risk actions, deny and redirect otherwise; correct or clear `directive` and `stalled` flags; leave what it is unsure about for you.
 6. **Review** — `hm_diff` every finished branch against the spec, `hm_merge` good work, `hm_retry` with a sharper spec otherwise. A task flagged `untested` (code changed, no test touched or run; see [craft.md](craft.md)) is refused by `hm_merge` until the lead retries it asking for the test or acknowledges the risk after reading the diff.
 7. **Report** — what was merged, what failed and why, what is left; then stop and wait for your next message.
+
+Two more steps run through all of it. **The tracker** ([work.md](work.md)): the lead plans a goal into issues with their order (`hm_issue_create` with `blocked_by`), dispatches issues rather than loose tasks (`hm_delegate`, or `hm_add_tasks` with `issue`), keeps the goal's updates current, and reads its mail when it waits. What agents file lands in triage, which is yours unless you hand it over. **Specialists** ([catalog.md](catalog.md)): when a task wants a kind of work a plain coder is not suited to, the lead looks at what is on (`hm_specialists`), and when the choice is not obvious it asks you (`hm_staffing`) instead of guessing; your answer comes back as a brief.
 
 The four companion skills (`hiveswarm-plan`, `-route`, `-review`, `-triage`) go deeper on writing specs and acceptance commands, choosing agents and handling probation and stalls, reading a diff before merging, and working the inbox. Their text is in `src/hiveswarm/lead_skills.py`.
 
@@ -42,8 +44,12 @@ For Claude Code: `claude mcp add hiveswarm -- hiveswarm-mcp`. `HIVESWARM_ORIGIN`
 | memory | `hm_recall`, `hm_remember` — what the swarm learned before, when `[memory]` is on ([memory.md](memory.md)) |
 | sessions | `hm_new_session`, `hm_sessions`, `hm_inbox`, `hm_send`, `hm_approve`, `hm_deny`, `hm_answer`, `hm_finish`, `hm_continue` |
 | standing orders | `hm_directive`, `hm_directives`, `hm_directive_clear`, `hm_clear_flag` |
+| tracker | `hm_issues`, `hm_issue`, `hm_issue_create`, `hm_issue_update`, `hm_comment`, `hm_link`, `hm_ready`, `hm_claim`, `hm_release`, `hm_delegate`, `hm_triage_list`, `hm_triage`, `hm_reviews`, `hm_goals`, `hm_goal`, `hm_goal_create`, `hm_goal_update`, `hm_goal_post`, `hm_waves`, `hm_wave_create`, `hm_pages`, `hm_page`, `hm_page_write`, `hm_mail`, `hm_mail_read` ([work.md](work.md)) |
+| catalog | `hm_specialists`, `hm_staffing` ([catalog.md](catalog.md)) |
 
-Every tool's docstring is its documentation; `hm_wait` is the one to read first — it blocks until a task finishes or something needs a human, reports `directive` and `stalled` flags once each, and returns early with `briefs` when the advisor has paused the project for a change of course.
+A coder gets the same server for the length of its run in a **worker role**: the tracker's reading tools, `hm_issue_create`, `hm_issue_update`, `hm_comment`, `hm_link`, `hm_claim`, `hm_release`, `hm_page_write` and mail, signed with its own agent id. It cannot dispatch, merge or triage.
+
+Every tool's docstring is its documentation; `hm_wait` is the one to read first — it blocks until a task finishes or something needs a human, reports `directive` and `stalled` flags once each, returns early with `briefs` when the chat agent has paused the project for a change of course, and carries new `mail`.
 
 ## Standing orders
 

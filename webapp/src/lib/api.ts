@@ -52,13 +52,23 @@ export const api = {
   live: (id: string) => req<LiveStep>("GET", `/tasks/${id}/live`),
   addTask: (project: string, spec: string, acceptance: string | null) =>
     req<{ id: string }>("POST", "/tasks", { project, spec, acceptance, origin: "app" }),
-  newSession: (p: { project: string; spec: string; acceptance?: string | null; agent: string; permission_mode: string; count?: number; lead?: boolean }) =>
+  newSession: (p: { project: string; spec: string; acceptance?: string | null; agent: string; permission_mode: string; count?: number; lead?: boolean; issue?: string; specialist?: string }) =>
     req<{ ids: string[]; id: string }>("POST", "/sessions", { ...p, origin: "app" }),
   sessionAnswer: (id: string, choice: string, text?: string) => req<{ ok: boolean }>("POST", `/sessions/${id}/answer`, { choice, text }),
   sessionSend: (id: string, text: string) => req<{ ok: boolean }>("POST", `/sessions/${id}/send`, { text }),
   sessionFinish: (id: string) => req<{ ok: boolean }>("POST", `/sessions/${id}/finish`),
   sessionContinue: (id: string, agent: string, permission_mode?: string) => req<{ ok: boolean; id?: string; pending?: boolean }>("POST", `/sessions/${id}/continue`, { agent, permission_mode }),
   sessionViewed: (id: string) => req<{ ok: boolean }>("POST", `/sessions/${id}/viewed`),
+  /** The last `lines` lines of a session's terminal, history included, as text. */
+  sessionScreen: async (id: string, lines = 2000): Promise<string> => {
+    const { command_id } = await req<{ command_id: string }>("POST", `/sessions/${id}/send`, { screen: true, lines });
+    for (let i = 0; i < 40; i++) {
+      const c = await req<{ done_at?: number | null; result?: string | null }>("GET", `/sessions/commands/${command_id}`);
+      if (c.done_at) return c.result || "";
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    return "";
+  },
   cancel: (id: string) => req<{ ok: boolean; reason?: string }>("POST", `/tasks/${id}/cancel`),
   retry: (id: string, spec?: string | null, acceptance?: string | null) => req<{ ok: boolean; reason?: string }>("POST", `/tasks/${id}/retry`, { spec, acceptance }),
   merge: (id: string, acknowledgeUntested = false) =>
@@ -79,7 +89,7 @@ export const api = {
   chatHome: (host: string | null, fresh = false) => req<ChatRef>("POST", "/chats/home", { host, fresh }),
   chatProject: (project: string, host: string | null) => req<ChatRef>("POST", `/chats/project/${project}`, { host }),
   settings: () => req<AppSettings>("GET", "/settings"),
-  setSettings: (p: { default_profile?: string; chat_model?: string; chat_effort?: string }) => req<AppSettings>("POST", "/settings", p),
+  setSettings: (p: { default_profile?: string; chat_model?: string; chat_effort?: string; chat?: Record<string, unknown> }) => req<AppSettings>("POST", "/settings", p),
   subscriptions: () => req<{ host: string; subscriptions: Subscription[] }>("GET", "/local/subscriptions"),
   projectPlan: (project: string) => req<{ project: string; plan: Plan | null }>("GET", `/projects/${project}/plan`),
   setPlan: (project: string, text: string) => req<{ project: string; plan: Plan }>("PUT", `/projects/${project}/plan`, { text, by: "you" }),

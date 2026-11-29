@@ -2,7 +2,8 @@ import { create } from "zustand";
 import type { Agent, FeedEntry, InboxItem, LocalInfo, Project, Summary, Task } from "./types";
 import { toast } from "sonner";
 import { api } from "./api";
-import { HOME, firstLine, isTerminal, liveAttention, roleOf, sessionOf } from "./utils";
+import { HOME, firstLine, isSide, isTerminal, liveAttention, sessionOf } from "./utils";
+import type { WorkCounts } from "./work";
 
 const FEED_MAX = 6000;
 const PER_TASK_MAX = 2500;
@@ -38,7 +39,27 @@ interface State {
   detail: { id: string; tab?: string } | null;
   /** the chat agent at Home (the one that belongs to no project) */
   homeChat: string | null;
+  /** the tracker's numbers and its change stamp, from the event stream */
+  work: WorkCounts | null;
+  /** whether the sidebar shows, per tab: hidden over the terminals until you ask, shown beside Work */
+  sidebar: { terminals: boolean; work: boolean };
+  /** the command menu */
+  menu: boolean;
+  /** a tile to hand the keyboard as soon as its workspace shows it */
+  pendingFocus: string | null;
+  /** the new-issue dialog, with what it starts from */
+  creating: { project?: string; parent?: string; status?: string; goal?: string } | null;
+  /** the issue shown beside a list (Space) */
+  peek: string | null;
+  /** the project of whatever the Work tab shows when its address does not name one (an issue, a goal, a page) */
+  workProject: string | null;
+  setWorkProject: (p: string | null) => void;
+  setCreating: (c: State["creating"]) => void;
+  setPeek: (key: string | null) => void;
 
+  toggleSidebar: (tab: "terminals" | "work") => void;
+  setMenu: (open: boolean) => void;
+  setPendingFocus: (id: string | null) => void;
   openDetail: (id: string, tab?: string) => void;
   closeDetail: () => void;
   setHomeChat: (id: string | null) => void;
@@ -89,7 +110,20 @@ export const useStore = create<State>((set, get) => ({
   bootstrapped: false,
   detail: null,
   homeChat: null,
+  work: null,
+  sidebar: { terminals: false, work: true },
+  menu: false,
+  pendingFocus: null,
+  creating: null,
+  peek: null,
+  setCreating: (creating) => set({ creating }),
+  setPeek: (peek) => set({ peek }),
+  workProject: null,
+  setWorkProject: (workProject) => set((s) => (s.workProject === workProject ? s : { workProject })),
 
+  toggleSidebar: (tab) => set((s) => ({ sidebar: { ...s.sidebar, [tab]: !s.sidebar[tab] } })),
+  setMenu: (open) => set({ menu: open }),
+  setPendingFocus: (id) => set({ pendingFocus: id }),
   openDetail: (id, tab) => set({ detail: { id, tab } }),
   closeDetail: () => set({ detail: null }),
   setHomeChat: (id) => set({ homeChat: id }),
@@ -149,7 +183,7 @@ export const useStore = create<State>((set, get) => ({
       source.onerror = () => set({ connected: false });
       source.addEventListener("error", () => undefined);
       source.addEventListener("state", (ev) => {
-        const d = JSON.parse((ev as MessageEvent).data) as { summary: Summary; tasks: Task[]; inbox: InboxItem[]; agents: Agent[] };
+        const d = JSON.parse((ev as MessageEvent).data) as { summary: Summary; tasks: Task[]; inbox: InboxItem[]; agents: Agent[]; work?: WorkCounts | null };
         const prev = get();
         const taskById: Record<string, Task> = {};
         for (const t of d.tasks) taskById[t.id] = t;
@@ -158,7 +192,7 @@ export const useStore = create<State>((set, get) => ({
         if (prev.bootstrapped) {
           for (const t of d.tasks) {
             const was = prev.taskById[t.id];
-            if (t.project === HOME || roleOf(t) === "chat") continue;  // a chat agent opening or closing is not news
+            if (t.project === HOME || isSide(t)) continue;  // a chat agent or a shell opening or closing is not news
             if (was && was.state !== t.state && isTerminal(t.state)) {
               notices.push({
                 id: `${t.id}-${t.state}-${t.updated_at}`,
@@ -208,6 +242,7 @@ export const useStore = create<State>((set, get) => ({
           taskById,
           inbox: d.inbox,
           agents: d.agents,
+          work: d.work && d.work.stamp !== prev.work?.stamp ? d.work : prev.work,
           notices: notices.slice(-30),
           seenAttention: seen,
           bootstrapped: true,

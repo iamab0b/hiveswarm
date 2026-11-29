@@ -56,7 +56,13 @@ export interface SessionInfo {
   lead?: boolean;
   persistent?: boolean;
   /** "chat" for a chat agent's session (the terminal at Home, or beside a project's lead) */
-  role?: "chat" | null;
+  role?: "chat" | "shell" | null;
+  /** the agent definition a chat agent runs with (harness, model, effort, endpoint …), set on the hub */
+  definition?: { adapter?: string; model?: string | null; effort?: string | null; endpoint?: string } | null;
+  /** the catalog specialist this session works as */
+  specialist?: string | null;
+  /** security testing: the only targets this session may touch */
+  scope?: string[] | null;
   model?: string | null;
   effort?: string | null;
   started_at?: number | null;
@@ -183,6 +189,13 @@ export interface AdapterInfo {
   /** what `model` may be set to: a published list (claude_code, codex, gemini) or what the CLI itself lists; empty = free text */
   models: string[];
   models_from?: string | null;
+  /** builtin, plugin, or a harness declared on the hub: a command-line template (cli) or an Agent Client Protocol agent (acp) */
+  kind?: string;
+  /** it can run in a terminal, so it can lead and be opened as a session */
+  sessions?: boolean;
+  /** it can be the chat agent */
+  chat?: boolean;
+  declared?: boolean;
 }
 
 export interface LocalAgentsInfo {
@@ -213,6 +226,14 @@ export interface ProfileRole {
   effort: string | null;
   agent_id?: string;
   live?: Agent | null;
+  /** the rest of an agent definition; all optional */
+  endpoint?: string;
+  context?: number;
+  permission_mode?: string;
+  timeout?: number;
+  flags?: string[];
+  env?: Record<string, string>;
+  mcp_servers?: Record<string, { command: string; args?: string[]; env?: Record<string, string> }>;
 }
 
 export interface ProfileCoder extends ProfileRole {
@@ -239,14 +260,14 @@ export interface SwarmProfile {
 export interface ProfileInput {
   name: string;
   note?: string;
-  lead: { adapter: string; model?: string | null; effort?: string | null };
-  coders: { adapter: string; model?: string | null; effort?: string | null; count: number }[];
+  lead: Record<string, unknown> & { adapter: string };
+  coders: (Record<string, unknown> & { adapter: string; count: number })[];
 }
 
 /** App-wide settings kept in the hub's config.toml. */
 export interface AppSettings {
   default_profile: string | null;
-  chat: { model: string | null; effort: string | null; error?: string | null };
+  chat: ProfileRole & { error?: string | null };
   chat_efforts: string[];
 }
 

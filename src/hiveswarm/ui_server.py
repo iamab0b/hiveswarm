@@ -122,8 +122,12 @@ async def events(request: Request) -> StreamingResponse:
                     last_state_at = now
                     summary, tasks, inbox, agents = await asyncio.gather(
                         _fetch("/summary"), _fetch("/tasks", limit=300, live="true"), _fetch("/inbox"), _fetch("/agents"))
+                    try:
+                        work = await _fetch("/work/counts")
+                    except Exception:
+                        work = None  # a hub older than the tracker
                     state = {"summary": summary, "tasks": tasks, "inbox": inbox.get("items", []), "agents": agents,
-                             "ts": int(time.time())}
+                             "work": work, "ts": int(time.time())}
                     h = hashlib.md5(json.dumps(state, sort_keys=True, default=str).encode()).hexdigest()
                     if h != last_state_hash:
                         if last_state_hash:
@@ -202,6 +206,22 @@ async def _adapter_info() -> list[dict[str, Any]]:
                     "effort_supported": a in adapters.EFFORT_FLAGS,
                     "models": curated or discovered,
                     "models_from": "list" if curated else (f"{binaries[a]} {' '.join(adapters.MODEL_LIST_ARGS[a])}" if discovered else None)})
+    # harnesses declared on the hub (a command-line template, an ACP agent) are offered next to the built-in ones
+    try:
+        declared = (await _fetch("/harnesses")).get("harnesses") or []
+    except Exception:
+        declared = []
+    have = {o["name"] for o in out}
+    for h in declared:
+        if not h.get("declared") or h.get("error") or h["name"] in have:
+            continue
+        out.append({"name": h["name"], "installed": bool(shutil.which(str(h.get("binary") or h["name"]))), "efforts": h.get("efforts") or [],
+                    "effort_supported": bool(h.get("effort")), "models": h.get("models") or [], "models_from": "harness" if h.get("models") else None,
+                    "kind": h.get("kind"), "sessions": bool(h.get("sessions")), "chat": bool(h.get("chat")), "declared": True})
+    for o in out:
+        o.setdefault("kind", "builtin")
+        o.setdefault("sessions", True)
+        o.setdefault("chat", o["name"] in ("claude_code", "codex"))
     return out
 
 
@@ -300,34 +320,68 @@ def _base_table(agents: dict[str, Any], adapter: str) -> dict[str, Any]:
     return {}
 
 
-def materialize(wanted: dict[str, dict[str, Any]], path: Path) -> dict[str, Any]:
-    """Make this machine's worker.toml carry the `[agents.*]` tables the profiled projects need (`GET /profiles/wanted`):
-    missing tables are written with the role's adapter, model, effort and lanes plus the adapter settings of the
-    machine's own table for that adapter; tables a profile wrote earlier are updated or, once no project needs them,
-    removed. A hand-written table with a wanted name is left alone and reported. The worker applies the file."""
-    from . import tomledit
-    agents = tomledit.read(path).get("agents") or {}
+def _empty(v: Any) -> bool:
+    return v in (None, "", [], {})
+
+
+def materialize(wanted: dict[str, dict[str, Any]], path: Path, harnesses: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Make this machine's worker.toml carry what the hub's profiles need (`GET /profiles/wanted`).
+
+    `[agents.*]`: a missing table is written with the role's definition (harness, model, effort, endpoint, context,
+    flags, env …) and lanes, plus the settings of the machine's own table for that harness; a table a profile wrote
+    earlier is updated or, once no project needs it, removed. A hand-written table with a wanted name is left alone
+    and reported. `[harnesses.*]`: the harnesses declared on the hub are copied here (marked `managed`), kept in step
+    and removed again when the hub no longer declares them. The worker applies the file."""
+    from . import profiles, tomledit
+    doc = tomledit.read(path)
+    agents = doc.get("agents") or {}
     changes: list[str] = []
     conflicts: list[str] = []
+    if harnesses is not None:
+        have = doc.get("harnesses") or {}
+        for name, spec in harnesses.items():
+            cur = have.get(name)
+            if cur is None or (cur.get("managed") and {k: v for k, v in cur.items() if k != "managed"} != spec):
+                tomledit.write_section(path, f"harnesses.{name}", {**spec, "managed": True})
+                changes.append(f"harness {name} {'added' if cur is None else 'updated'}")
+            elif not cur.get("managed") and {k: v for k, v in cur.items()} != spec:
+                conflicts.append(f"harnesses.{name}")
+        for name, cur in have.items():
+            if isinstance(cur, dict) and cur.get("managed") and name not in harnesses:
+                tomledit.write_section(path, f"harnesses.{name}", None)
+                changes.append(f"harness {name} removed")
     for aid, spec in wanted.items():
+        owned = {k: spec.get(k) for k in profiles.TABLE_KEYS if not _empty(spec.get(k))}
+        extras = sorted(k for k in owned if k not in ("adapter", "model", "effort"))
         cur = agents.get(aid)
         if cur is None:
             base = {k: v for k, v in _base_table(agents, spec["adapter"]).items() if k not in _INHERIT_SKIP and not isinstance(v, dict)}
-            table = {**base, "adapter": spec["adapter"], "model": spec.get("model"), "effort": spec.get("effort"),
+            table = {**base, "adapter": spec["adapter"], "model": spec.get("model"), "effort": spec.get("effort"), **owned,
                      "concurrency": int(spec["concurrency"]), "profile": spec["profile"]}
+            if extras:
+                table["defined"] = extras
             tomledit.write_section(path, f"agents.{aid}", table)
             changes.append(f"{aid} added ×{spec['concurrency']}")
         elif cur.get("profile") != spec["profile"]:
             conflicts.append(aid)
         else:
-            diff = {k: spec.get(k) for k in ("model", "effort") if (cur.get(k) or None) != (spec.get(k) or None)}
+            diff: dict[str, Any] = {k: spec.get(k) for k in ("model", "effort") if (cur.get(k) or None) != (spec.get(k) or None)}
             if int(cur.get("concurrency", 1)) != int(spec["concurrency"]):
                 diff["concurrency"] = int(spec["concurrency"])
             if cur.get("adapter") != spec["adapter"]:
                 diff["adapter"] = spec["adapter"]
+            before = [str(k) for k in cur.get("defined") or []]
+            for k in extras:
+                if cur.get(k) != owned[k]:
+                    diff[k] = owned[k]
+            for k in before:  # a setting the definition wrote earlier and no longer has
+                if k not in extras and k in cur:
+                    diff[k] = None
+            if before != extras:
+                diff["defined"] = extras or None
             if diff:
                 tomledit.update_section(path, f"agents.{aid}", diff)
-                changes.append(f"{aid} " + ", ".join(f"{k}={v}" for k, v in diff.items()))
+                changes.append(f"{aid} " + ", ".join(k if isinstance(v, (dict, list)) else f"{k}={v}" for k, v in diff.items() if k != "defined"))
     for aid, cur in agents.items():
         if isinstance(cur, dict) and cur.get("profile") and aid not in wanted:
             tomledit.write_section(path, f"agents.{aid}", None)
@@ -341,8 +395,8 @@ async def _materialize_now() -> dict[str, Any]:
         path = _cfg_path(None)
     except FileNotFoundError:
         return {"ok": False, "reason": "no worker.toml on this machine", "changes": [], "conflicts": []}
-    wanted = (await _fetch("/profiles/wanted")).get("tables") or {}
-    return await asyncio.to_thread(materialize, wanted, path)
+    got = await _fetch("/profiles/wanted")
+    return await asyncio.to_thread(materialize, got.get("tables") or {}, path, got.get("harnesses"))
 
 
 @app.post("/api/local/materialize")
@@ -374,6 +428,66 @@ async def _materialize_loop() -> None:
 @app.on_event("startup")
 async def _start_materialize() -> None:
     asyncio.create_task(_materialize_loop())
+
+
+# ── connections: what this machine has for the hub's harnesses and endpoints ──
+
+@app.get("/api/local/harnesses")
+async def local_harnesses() -> dict[str, Any]:
+    """Every harness the hub knows, with whether its command is installed on this machine."""
+    import shutil as _sh
+    try:
+        rows = (await _fetch("/harnesses")).get("harnesses") or []
+    except Exception as e:
+        return {"ok": False, "reason": str(e)[:200], "harnesses": []}
+    out = []
+    for h in rows:
+        binary = h.get("binary") or h["name"]
+        out.append({**{k: v for k, v in h.items() if k != "spec"}, "spec": h.get("spec"), "installed": bool(binary and _sh.which(str(binary)))})
+    return {"ok": True, "harnesses": out, "host": socket.gethostname()}
+
+
+@app.post("/api/local/endpoints/probe")
+async def local_endpoint_probe(request: Request) -> dict[str, Any]:
+    """Ask an API endpoint which models it serves, from this machine and with this machine's key (the variable named
+    by `key_env`). Used to fill in an endpoint's model list; the key itself never leaves the machine or the request."""
+    body = await request.json()
+    base = str(body.get("base_url") or "").strip().rstrip("/")
+    fmt_ = str(body.get("format") or "openai")
+    key_env = str(body.get("key_env") or "").strip()
+    if not re.match(r"^https?://", base):
+        return {"ok": False, "error": "base_url starts with http:// or https://", "models": []}
+    key = os.environ.get(key_env, "") if key_env else ""
+    headers: dict[str, str] = {}
+    if fmt_ == "anthropic":
+        url = base + ("/models" if base.endswith("/v1") else "/v1/models")
+        headers["anthropic-version"] = "2023-06-01"
+        if key:
+            headers["x-api-key"] = key
+    else:
+        url = base + "/models"
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+    try:
+        async with httpx.AsyncClient(timeout=15, follow_redirects=True) as c:
+            r = await c.get(url, headers=headers)
+    except httpx.HTTPError as e:
+        return {"ok": False, "error": f"no answer from {url}: {type(e).__name__}", "models": [], "key_present": bool(key)}
+    if r.status_code >= 400:
+        hint = f" ({key_env} is not set on this machine)" if key_env and not key and r.status_code in (401, 403) else ""
+        return {"ok": False, "error": f"{url} answered {r.status_code}{hint}", "models": [], "key_present": bool(key)}
+    try:
+        data = r.json()
+    except Exception:
+        return {"ok": False, "error": f"{url} did not answer with JSON", "models": [], "key_present": bool(key)}
+    rows = data.get("data") if isinstance(data, dict) else data
+    models = []
+    for m in rows if isinstance(rows, list) else []:
+        if isinstance(m, dict) and m.get("id"):
+            ctx = m.get("context_length") or m.get("context_window") or (m.get("top_provider") or {}).get("context_length") \
+                or m.get("max_context_length") or m.get("max_model_len")
+            models.append({"id": str(m["id"]), "context": int(ctx) if isinstance(ctx, (int, float)) and ctx else None})
+    return {"ok": True, "models": models[:500], "key_present": bool(key), "url": url}
 
 
 # ── subscriptions: the agent CLIs on this machine and their sign-ins ──────

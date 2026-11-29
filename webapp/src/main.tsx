@@ -5,6 +5,12 @@ import "./index.css";
 import { Shell } from "./components/Shell";
 import TerminalsPage from "./pages/Terminals";
 import ControlPage from "./pages/Control";
+import { IssuePage, IssuesPage, MyIssuesPage, TriagePage, ViewPage, WorkLayout } from "./pages/Work";
+import { InboxPage } from "./components/work/Inbox";
+import { ReviewsPage } from "./components/work/Reviews";
+import { GoalPage, GoalsPage } from "./components/work/Goals";
+import { WavePage, WavesPage } from "./components/work/Waves";
+import { PageEditor, PagesPage } from "./components/work/Pages";
 import { useStore } from "./lib/store";
 import { HOME } from "./lib/utils";
 
@@ -37,6 +43,28 @@ const router = createBrowserRouter([
       { index: true, element: terminals },
       { path: "p/:project", element: terminals },
       { path: "control", element: <ControlPage /> },
+      {
+        path: "work",
+        element: <WorkLayout />,
+        children: [
+          { index: true, element: <Navigate to="/work/inbox" replace /> },
+          { path: "inbox", element: <InboxPage /> },
+          { path: "my", element: <MyIssuesPage /> },
+          { path: "reviews", element: <ReviewsPage /> },
+          { path: "all", element: <IssuesPage /> },
+          { path: "p/:project", element: <IssuesPage /> },
+          { path: "p/:project/issues", element: <IssuesPage /> },
+          { path: "p/:project/triage", element: <TriagePage /> },
+          { path: "p/:project/goals", element: <GoalsPage /> },
+          { path: "p/:project/waves", element: <WavesPage /> },
+          { path: "p/:project/pages", element: <PagesPage /> },
+          { path: "goals/:id", element: <GoalPage /> },
+          { path: "waves/:id", element: <WavePage /> },
+          { path: "pages/:id", element: <PageEditor /> },
+          { path: "views/:id", element: <ViewPage /> },
+          { path: "issue/:key", element: <IssuePage /> },
+        ],
+      },
       { path: "lead", element: <LeadRedirect /> },
       { path: "lead/:project", element: <LeadRedirect /> },
       { path: "tasks/:id", element: <TaskRedirect /> },

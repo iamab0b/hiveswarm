@@ -183,6 +183,75 @@ def cmd_profiles(a: argparse.Namespace) -> None:
         print(f"  on: {used}")
 
 
+_PRIO = {0: "-", 1: "urgent", 2: "high", 3: "medium", 4: "low"}
+
+
+def _count(n: int, word: str) -> str:
+    return f"{n} {word}" + ("" if n == 1 else "s")
+
+
+def cmd_issues(a: argparse.Namespace) -> None:
+    """The tracker from a terminal: `hm issues [project]` lists, `hm issues KEY` shows one."""
+    ref = getattr(a, "ref", None)
+    if ref and "-" in ref and ref.rsplit("-", 1)[1].isdigit():
+        i = _get(f"/issues/{ref}")
+        print(f"{i['key']}  {i['title']}")
+        print(f"  {i['status']} · priority {_PRIO.get(i['priority'], '-')} · {i['project']}"
+              + (f" · delegate {i['delegate']}" if i.get("delegate") else "") + (f" · goal {i['goal']['name']}" if i.get("goal") else ""))
+        for k, label in (("blocked_by", "blocked by"), ("blocks", "blocks"), ("related", "related")):
+            if (i.get("relations") or {}).get(k):
+                print(f"  {label}: " + ", ".join(x["key"] for x in i["relations"][k]))
+        if i.get("description"):
+            print("\n" + i["description"].strip())
+        if i.get("acceptance"):
+            print(f"\nacceptance: {i['acceptance']}")
+        for r in i.get("run_list") or []:
+            print(f"  run {r['id'][:8]}  {r['state']:10} {r.get('agent') or '-'}" + ("  merged" if r.get("merged_at") else ""))
+        for e in [e for e in i.get("events") or [] if e["kind"] == "comment"][-10:]:
+            print(f"\n  {e.get('actor') or '?'}: {(e.get('body') or '').strip()}")
+        return
+    status = "triage" if a.triage else a.status
+    rows = _get("/issues", project=ref, status=status, open=None if (status or a.all) else "1", limit=a.limit).get("issues") or []
+    if not rows:
+        print("no issues" + (f" in {ref}" if ref else "") + ("; agents file them as they plan, or create one in the app's Work tab (C)" if not status else ""))
+        return
+    for i in rows:
+        flags = " ".join(x for x in ("blocked" if i.get("blocked") else "", i.get("delegate") or "", " ".join(f"#{lab}" for lab in i.get("labels") or [])) if x)
+        print(f"{i['key']:10} {i['status']:12} {_PRIO.get(i['priority'], '-'):7} {i['title'][:70]}" + (f"  [{flags}]" if flags else ""))
+
+
+def cmd_catalog(a: argparse.Namespace) -> None:
+    """Packs of specialists: `hm catalog` lists them, `hm catalog on|off PACK` turns one on or off."""
+    if a.action in ("on", "off"):
+        if not a.pack:
+            print("which pack?", file=sys.stderr)
+            sys.exit(1)
+        r = _post(f"/catalog/packs/{a.pack}", {"enabled": a.action == "on"})
+        print("on: " + (", ".join(r.get("enabled") or []) or "(none)"))
+        return
+    for p in _get("/catalog").get("packs") or []:
+        mark = "on " if p["enabled"] else "off"
+        print(f"{mark} {p['name']:18} {p['title']}: {_count(len(p['specialists']), 'specialist')}, {_count(len(p['skills']), 'skill')}"
+              + ("  (tests a running system: needs targets and your approval per run)" if p.get("scoped") else ""))
+        if a.action == "list" and a.pack == p["name"]:
+            for s in p["specialists"]:
+                print(f"      {s['id']:40} {', '.join(s['roles']):24} {s['description'][:80]}")
+
+
+def cmd_connections(a: argparse.Namespace) -> None:
+    """API endpoints and harnesses declared on the hub."""
+    eps = _get("/endpoints").get("endpoints") or []
+    print("API endpoints" + ("" if eps else ": none (add one on the app's Control tab or under [endpoints.<name>] in the hub's config.toml)"))
+    for e in eps:
+        key = f"key in ${e['key_env']}" if e.get("key_env") else "no key"
+        print(f"  {e['name']:16} {e['format']:9} {e['base_url']}  ({key}; {_count(len(e['models']), 'model')}" + (f"; used by {', '.join(e['used_by'])}" if e["used_by"] else "") + ")")
+    print("Harnesses")
+    for h in _get("/harnesses").get("harnesses") or []:
+        what = {"builtin": "built in", "plugin": "plugin", "acp": "Agent Client Protocol", "cli": "command line"}.get(h["kind"], h["kind"])
+        extra = "  " + " ".join((h.get("spec") or {}).get("command") or (h.get("spec") or {}).get("headless") or []) if h.get("declared") else ""
+        print(f"  {h['name']:16} {what:22}" + (" chat" if h.get("chat") else "     ") + (" sessions" if h.get("sessions") else "") + (f"  INVALID: {h['error']}" if h.get("error") else extra))
+
+
 def cmd_deferred(a: argparse.Namespace) -> None:
     if a.resolve:
         r = _post(f"/deferred/{a.resolve}/resolve", {"by": "you", "note": a.note})
@@ -710,6 +779,22 @@ def main() -> None:
     s.add_argument("--resolve", metavar="ID", default=None)
     s.add_argument("--note", default=None, help="why it is resolved (with --resolve)")
     s.set_defaults(fn=cmd_deferred)
+
+    s = sub.add_parser("issues", help="the tracker: hm issues [project] lists open issues, hm issues ORB-12 shows one; --triage, --status, --all")
+    s.add_argument("ref", nargs="?", help="a project, or an issue key")
+    s.add_argument("--status")
+    s.add_argument("--triage", action="store_true")
+    s.add_argument("--all", action="store_true", help="closed issues too")
+    s.add_argument("--limit", type=int, default=100)
+    s.set_defaults(fn=cmd_issues)
+
+    s = sub.add_parser("catalog", help="packs of specialists: hm catalog | hm catalog list PACK | hm catalog on PACK | hm catalog off PACK")
+    s.add_argument("action", nargs="?", default="show", choices=["show", "list", "on", "off"])
+    s.add_argument("pack", nargs="?")
+    s.set_defaults(fn=cmd_catalog)
+
+    s = sub.add_parser("connections", help="the API endpoints and harnesses declared on the hub")
+    s.set_defaults(fn=cmd_connections)
 
     s = sub.add_parser("profiles", help="profiles: which models lead and code; --project shows what a project runs on")
     s.add_argument("--project", help="show this project's profile resolved to agents and live lanes")

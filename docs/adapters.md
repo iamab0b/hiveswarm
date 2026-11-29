@@ -4,6 +4,11 @@ An adapter is the piece of Hiveswarm that knows how to drive one coding agent: h
 feed it, and how to read its output. Six ship in the box (`claude_code`, `codex`, `cursor`, `gemini`, `antigravity`,
 `opencode`). You can add your own from a separate package without touching Hiveswarm.
 
+Most agents do not need this page. An agent that speaks the Agent Client Protocol, or that has a command line which
+takes a prompt, becomes a harness with a few lines of config and no code: see [connections.md](connections.md#harnesses).
+Write a plugin when you need what config cannot give: a parser that turns the agent's output into `tool` and
+`result` entries, usage and cost, or a start-up sequence of your own.
+
 ## The contract
 
 An adapter is a plain function:
@@ -63,7 +68,12 @@ my_agent.session_argv = lambda cfg, prompt, mode: ["my-agent", "--interactive", 
 
 `session_argv` is used for interactive sessions in the app's terminals (`hm session`, a project's lead and the agents it starts). Without it a
 session runs `<binary> <prompt>` and relies on the generic screen monitor to spot permission prompts. `mode` is
-`"auto"`, `"acceptEdits"` or `"bypass"`.
+`"auto"`, `"ask"`, `"acceptEdits"` or `"bypass"`.
+
+What an agent definition adds reaches a plugin without any work on its side: the definition's `env` table and its
+API endpoint (as `OPENAI_BASE_URL` / `OPENAI_API_KEY` or `ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN`) are in the
+environment of every process `run_cli` starts, and `cfg` carries `base_url`, `api_format`, `key_env`, `context` and
+`flags` for an adapter that wants to place them itself (`extra_flags(cfg)` returns the flags).
 
 ## Registering it
 

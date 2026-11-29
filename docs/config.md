@@ -94,6 +94,9 @@ The token is not in the file: set `HIVESWARM_TOKEN` (in `~/.hiveswarm/env`). Wit
 | `profile` | none | the profile the project runs on ([profiles.md](profiles.md)); set when the project is created (by the chat agent or the *new project* dialog) or in its settings, fixed once the project has a task |
 | `lanes` | `{}` | per-project lane counts for the profile's coders, by agent id (`[projects.<name>.lanes]`, `deep-claude-opus-medium = 3`); the ×n steppers write it |
 | `agents` | `[]` | the roster of a project without a profile: only these agent ids (or adapters) take its work; the project's settings edit it ([profiles.md](profiles.md)) |
+| `prefix` | from the name | the key prefix of the project's issues (`ORB` gives `ORB-12`): letters and digits, up to eight, starting with a letter. Read once, when the project gets its first issue ([work.md](work.md)) |
+| `staffing` | `{}` | who does which kind of work, remembered from your answers to the lead's staffing question (`[projects.<name>.staffing]`, `review = "specialist:core/code-reviewer"`); the project's settings list them ([catalog.md](catalog.md)) |
+| `security.targets` | `[]` | what the security-testing pack may touch in this project: `localhost`, loopback and private addresses or networks, with an optional port. Empty means security testing cannot run ([catalog.md](catalog.md#security-testing)) |
 
 ### `[profiles.<name>]`
 
@@ -102,8 +105,22 @@ Which models a project's swarm runs on ([profiles.md](profiles.md)); the Control
 | key | | |
 |---|---|---|
 | `note` | `""` | shown on the profile's card |
-| `lead` | required | a table with `adapter` (a CLI that runs sessions), `model`, `effort`: runs the project's lead, in a lane of its own |
-| `coders.<key>` | at least one | a table per thing that codes: `adapter`, `model`, `effort`, `count` (lanes, 1–32; a hub lane is always 1). The key is what it runs (`claude-opus-medium`); the app derives it |
+| `lead` | required | an agent definition on a harness that runs sessions: runs the project's lead, in a lane of its own |
+| `coders.<key>` | at least one | an agent definition per thing that codes, plus `count` (lanes, 1–32; a hub lane is always 1). The key is what it runs (`claude-opus-medium`, with the endpoint's name at the end when it has one); the app derives it |
+
+An **agent definition** is the same set of keys wherever it appears (a profile's `lead`, each of its `coders`, `[chat]`):
+
+| key | | |
+|---|---|---|
+| `adapter` | `claude_code` | the harness: built in, a plugin, or one declared under `[harnesses.*]` |
+| `model`, `effort` | the harness's own | `effort` only where the harness has one |
+| `endpoint` | none | an `[endpoints.*]` name: where the harness sends its model calls |
+| `context` | from the endpoint's model list | the model's context length in tokens; the router does not give the agent a task that cannot fit |
+| `permission_mode` | `auto` | the default for its sessions: `auto`, `ask`, `acceptEdits`, `bypass` |
+| `timeout` | `1800` | seconds per headless attempt |
+| `flags` | `[]` | extra command-line arguments |
+| `env` | `{}` | extra environment variables for the process |
+| `mcp_servers` | `{}` | extra MCP servers (`command`, `args`, `env`), up to eight |
 
 The lead runs as agent `<name>-lead`, each coder as `<name>-<key>`; the app writes those `[agents.*]` tables into the worker.toml of its own machine and keeps them in step with the projects' lane counts. Changes to `config.toml` are picked up without a restart.
 
@@ -114,8 +131,25 @@ App-wide settings the Control tab writes (`GET/POST /settings`).
 | key | default | |
 |---|---|---|
 | `defaults.profile` | none | the profile a project gets when the [chat agent](chat.md) starts it without naming one, and what the *new project* dialog preselects |
-| `chat.model` | Claude Code's default | the model of every chat agent (passed as `--model`) |
-| `chat.effort` | Claude Code's default | its reasoning effort: `low`, `medium`, `high`, `xhigh` or `max` |
+| `chat.adapter` | `claude_code` | the harness of every chat agent: Claude Code, Codex or an ACP harness |
+| `chat.model`, `chat.effort` | the harness's own | its model and reasoning effort |
+| `chat.endpoint`, `chat.context`, `chat.flags`, `chat.env`, `chat.mcp_servers` | none | the rest of an agent definition, as above |
+
+### `[endpoints.<name>]`, `[harnesses.<name>]`
+
+API endpoints and harnesses declared without code; the Control tab's Connections section writes them ([connections.md](connections.md) has every key and examples).
+
+| table | keys |
+|---|---|
+| `[endpoints.<name>]` | `format` (`openai` or `anthropic`), `base_url`, `key_env` (the name of the variable that holds the key on the worker machine; the key is never in a config file), `note`, and `[endpoints.<name>.models]` with model id = context length |
+| `[harnesses.<name>]` with `kind = "cli"` | `headless` and/or `interactive` (command-line templates), `binary`, `prompt` (`arg` or `stdin`), `models`, `efforts`, `env`, `capabilities`, `note` |
+| `[harnesses.<name>]` with `kind = "acp"` | `command` (what starts the agent in Agent Client Protocol mode), `binary`, `models`, `efforts`, `env`, `note` |
+
+### `[catalog]`
+
+| key | default | |
+|---|---|---|
+| `packs` | `[]` | the packs of specialists that are turned on ([catalog.md](catalog.md)). Nothing is on by default |
 
 ### `[rulesets]`
 
@@ -138,7 +172,7 @@ Changes to `config.toml` are picked up without a restart. [craft.md](craft.md) h
 
 ### `[workers.prime_agent]`, `[workers.local_direct]`, `[inference]`
 
-Optional hub-local lanes for a machine that runs a model itself. `prime_agent` drives a coding agent inside a Docker container (`container`, `worktree_mount`, `timeout_seconds`, `extra_args`); `local_direct` asks a bare model at `inference.url` (`model`, `max_tokens`, `timeout_seconds`) for a diff. `prime_agent` is considered whenever its container is running unless `enabled = false`; `local_direct` only with `enabled = true`. Both appear on `GET /agents`, `hm agents` and the Agents page as *hub lanes* (`local: true`), with `alive` telling whether the container is up; they run one lane each and are configured only here, never from the app. The daemon re-reads this file on change.
+Optional hub-local lanes for a machine that runs a model itself. Either takes `context` (the model's context length in tokens) for routing. `prime_agent` drives a coding agent inside a Docker container (`container`, `worktree_mount`, `timeout_seconds`, `extra_args`); `local_direct` asks a bare model at `inference.url` (`model`, `max_tokens`, `timeout_seconds`) for a diff. `prime_agent` is considered whenever its container is running unless `enabled = false`; `local_direct` only with `enabled = true`. Both appear on `GET /agents`, `hm agents` and the Agents page as *hub lanes* (`local: true`), with `alive` telling whether the container is up; they run one lane each and are configured only here, never from the app. The daemon re-reads this file on change.
 
 ## worker.toml
 
@@ -162,7 +196,7 @@ The table name is the agent id shown everywhere; `adapter` picks the implementat
 
 | key | default | applies to | |
 |---|---|---|---|
-| `adapter` | the table name | all | `claude_code`, `codex`, `cursor`, `gemini`, `antigravity`, `opencode`, or a plugin ([adapters.md](adapters.md)) |
+| `adapter` | the table name | all | `claude_code`, `codex`, `cursor`, `gemini`, `antigravity`, `opencode`, a harness declared under `[harnesses.*]` ([connections.md](connections.md)), or a plugin ([adapters.md](adapters.md)) |
 | `enabled` | `true` | all | |
 | `binary` | adapter's default | all | executable to look for on PATH |
 | `concurrency` | `1` | all | parallel lanes for this agent; the Control tab edits it in place and the worker resizes within ~10 s (see below) |
@@ -177,6 +211,10 @@ The table name is the agent id shown everywhere; `adapter` picks the implementat
 | `force` | `false` | cursor | `cursor-agent --force` |
 | `yolo` | `true` | gemini | `gemini --yolo` |
 | `pty` | `false` | antigravity | run under a pseudo-terminal |
+| `base_url`, `api_format`, `key_env` | none | all | an API endpoint for this agent. A profile writes them from `[endpoints.*]`; in a hand-written table set them yourself |
+| `context`, `flags`, `env`, `mcp_servers` | none | all | as in an agent definition (above) |
+
+`[harnesses.<name>]` tables are read from `worker.toml` too, with the same keys as on the hub. The app copies the hub's into the `worker.toml` of the machine it runs on and marks them `managed = true`; one you write yourself is left alone.
 
 ### `[chat]` (worker.toml)
 
@@ -184,8 +222,8 @@ A worker that has tmux and serves Claude Code registers a chat agent by itself (
 
 | key | default | |
 |---|---|---|
-| `enabled` | unset | `false`: this worker runs no chat agents; `true`: it does even without a Claude Code table |
-| `config_dir`, `oauth_token_file`, … | from `[agents.claude_code]` | Claude Code settings for chat agents only; the model and effort are not set here but on the hub (`[chat]` in `config.toml`) |
+| `enabled` | unset | `false`: this worker runs no chat agents and no shells; `true`: it does even without a Claude Code table |
+| `config_dir`, `oauth_token_file`, … | from `[agents.claude_code]` | Claude Code settings for chat agents only; the harness, model and effort are not set here but on the hub (`[chat]` in `config.toml`) |
 
 ### Lane counts
 
@@ -210,6 +248,7 @@ Every worker running that agent checks for it every 10 seconds and sizes its lan
 | `HIVESWARM_URL`, `HIVESWARM_TOKEN` | how `hm`, the app and the MCP server reach the daemon |
 | `HIVESWARM_DECIDE_API_KEY` / `OPENAI_API_KEY`, `TYPESAFE_API_KEY` | decide backends |
 | `HIVESWARM_ORIGIN` | label the MCP server puts on tasks it creates |
-| `HIVESWARM_ROLE` | which tools `hiveswarm-mcp` offers: unset for the lead's full set, `chat` for the [chat agent](chat.md#tools-of-the-chat-role)'s |
+| `HIVESWARM_ROLE` | which tools `hiveswarm-mcp` offers: unset for the lead's full set, `chat` for the [chat agent](chat.md#tools-of-the-chat-role)'s, `worker` for what a coder gets during a run (with `HIVESWARM_TASK` and `HIVESWARM_PROJECT`, which the worker sets) |
+| the variable an endpoint's `key_env` names | the API key of that endpoint, on the machine that runs the harness (put it in `~/.hiveswarm/env`) |
 | `HIVESWARM_NETLOG` | `0` turns off the per-request connection log (`~/.hiveswarm/logs/net-*.jsonl`) |
 | `HIVEMIND_*` | the pre-rename names still work |

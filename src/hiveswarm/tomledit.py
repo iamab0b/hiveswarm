@@ -47,6 +47,15 @@ def fmt(value: Any) -> str:
     raise TypeError(f"cannot write {type(value).__name__} to TOML")
 
 
+_BARE = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def key(k: Any) -> str:
+    """A key as TOML wants it: bare when it can be, quoted otherwise (`"gpt-5.5"`, `"qwen/qwen3-coder"`)."""
+    k = str(k)
+    return k if _BARE.fullmatch(k) else fmt(k)
+
+
 def render_section(name: str, values: dict[str, Any]) -> str:
     """`[name]` with its scalar keys, followed by `[name.sub]` tables for dict values."""
     lines = [f"[{name}]"]
@@ -55,10 +64,10 @@ def render_section(name: str, values: dict[str, Any]) -> str:
         if isinstance(v, dict):
             subs.append((k, v))
         elif v is not None:
-            lines.append(f"{k} = {fmt(v)}")
+            lines.append(f"{key(k)} = {fmt(v)}")
     out = "\n".join(lines) + "\n"
     for k, v in subs:
-        out += "\n" + render_section(f"{name}.{k}", v)
+        out += "\n" + render_section(f"{name}.{key(k)}", v)
     return out
 
 

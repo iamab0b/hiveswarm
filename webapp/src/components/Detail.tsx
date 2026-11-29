@@ -86,7 +86,7 @@ function Row({ k, v }: { k: string; v: React.ReactNode }) {
   );
 }
 
-const ROLE_TITLE = { chat: "Chat agent", lead: "Lead", session: "Agent", task: "Task" } as const;
+const ROLE_TITLE = { chat: "Chat agent", lead: "Lead", session: "Agent", task: "Task", shell: "Shell" } as const;
 
 /** Everything about one task or agent that its tile has no room for: what it was asked, its attempts, its events,
  *  its diff, its standing orders, and the actions on it. Opens over the workspace; the tile stays where it is. */
@@ -113,7 +113,7 @@ function Detail({ id, tab: firstTab, onClose }: { id: string; tab?: string; onCl
   }, [id, t?.state]);
   const lastErr = useMemo(() => [...(detail?.attempts || [])].reverse().find((a) => a.verifier_log)?.verifier_log || "", [detail]);
   if (!t) return <EmptyState title="Not found" hint="It may have been deleted." action={<Button onClick={onClose}>Close</Button>} />;
-  const role = roleOf(t);
+  const role = roleOf(t) === "shell" ? "chat" : roleOf(t);  // a shell's record reads like a chat agent's: no verdict, no orders
   const sess = sessionOf(t);
   const isSession = t.kind === "session";
   // a finished task is claimed by nobody; the agent of its last attempt is who did it

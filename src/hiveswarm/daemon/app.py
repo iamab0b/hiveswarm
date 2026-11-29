@@ -7,11 +7,11 @@ from typing import Any
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from pydantic import BaseModel
 
-from .. import advisor, db, directives, memory, overlaps, perf, profiles, rulesets, sessions, worktree
+from .. import advisor, db, directives, memory, overlaps, perf, profiles, rulesets, sessions, tracker, worktree
 from .. import chat as chat_mod
 from .. import projects as projects_mod
 from ..config import env_secret, load, load_current
-from . import dispatcher
+from . import connect, dispatcher, staff, work
 
 app = FastAPI(title="hiveswarm")
 _stop = threading.Event()
@@ -26,6 +26,11 @@ def _auth(authorization: str | None = Header(default=None)) -> None:
         raise HTTPException(status_code=401, detail="unauthorized")
 
 
+app.include_router(connect.router, dependencies=[Depends(_auth)])
+app.include_router(work.router, dependencies=[Depends(_auth)])
+app.include_router(staff.router, dependencies=[Depends(_auth)])
+
+
 class TaskAdd(BaseModel):
     project: str
     spec: str
@@ -34,6 +39,8 @@ class TaskAdd(BaseModel):
     base_ref: str = "HEAD"
     origin: str | None = None
     agent: str | None = None
+    issue: str | None = None       # the issue this is a run of (`ORB-12`); without one the task gets an issue of its own
+    specialist: str | None = None  # a specialist from the catalog to work as
 
 
 class AdviseIn(BaseModel):
@@ -51,6 +58,7 @@ class Register(BaseModel):
     effort: str | None = None
     configured: int | None = None  # lanes the worker's own worker.toml asks for (`concurrency`)
     profile: str | None = None     # the profile that wrote this agent's table, when one did
+    context: int | None = None     # the model's context length in tokens, when the agent's definition states it
 
 
 class CapacityIn(BaseModel):
@@ -123,6 +131,9 @@ class SessionAdd(BaseModel):
     lead: bool = False
     origin: str | None = None
     persistent: bool = False
+    issue: str | None = None
+    specialist: str | None = None
+    approved: bool = False  # set by the hub itself when you approved a security-testing run an agent asked for
 
 
 class LeadIn(BaseModel):
@@ -188,6 +199,11 @@ class CommandDone(BaseModel):
 
 
 @app.on_event("startup")
+def _startup_tracker() -> None:
+    tracker.install()
+
+
+@app.on_event("startup")
 def _startup() -> None:
     global _thread
     db.migrate()
@@ -209,18 +225,60 @@ def health() -> dict[str, Any]:
     return {"ok": True, "dispatcher_alive": bool(_thread and _thread.is_alive()), "tasks": counts, "agents_alive": agents}
 
 
+def _specialist(name: str | None, project: str | None = None, headless: bool = False) -> str | None:
+    """A specialist's id as the catalog knows it, or a 400 that says why it cannot be used here."""
+    name = (name or "").strip()
+    if not name or name == "none":
+        return None
+    from .. import catalog
+    try:
+        found = catalog.usable(name, project)
+    except catalog.CatalogError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    if found["scoped"] and headless:
+        raise HTTPException(status_code=400, detail=f"{found['id']} tests a running system: it runs only as a session in which you approve "
+                                                    "every action. Start it from its issue (hm_delegate with interactive=true).")
+    return str(found["id"])
+
+
+def _is_agent(origin: str | None) -> bool:
+    """Whether a request came from an agent (the lead, the chat agent, an agent at work) and not from you."""
+    o = (origin or "").strip().lower()
+    return o.startswith(("lead", "chat", "worker", "run:", "advisor", "agent"))
+
+
+def _attach(tid: str, issue: str | None, origin: str | None) -> str | None:
+    """Every task and session is a run of an issue: the one named, or one made from its own text."""
+    try:
+        got = tracker.attach_task(tid, issue, work._who(origin) if origin and origin != "test" else (origin or tracker.HUB))
+        return got["key"] if got else None
+    except Exception as e:  # the tracker must never stop work from being enqueued
+        db.log_append(tid, "daemon", f"not linked to an issue: {e}")
+        return None
+
+
 @app.post("/tasks", dependencies=[Depends(_auth)])
 def task_add(t: TaskAdd) -> dict[str, Any]:
     cfg = load()
     repo = t.repo_path or cfg.project(t.project).get("repo_path")
     if not repo:
         raise HTTPException(status_code=400, detail="repo_path required (or configure projects.<name>.repo_path)")
+    if t.issue:
+        try:
+            if tracker.resolve(t.issue)["project"] != t.project:
+                raise HTTPException(status_code=400, detail=f"{t.issue} is not an issue of {t.project}")
+        except tracker.NotFound as e:
+            raise HTTPException(status_code=404, detail=str(e)) from e
+    specialist = _specialist(t.specialist, t.project, headless=True)
     tid = db.task_insert(t.project, t.spec, t.acceptance, repo, t.base_ref, t.agent or None)
+    if specialist:
+        db.run("UPDATE tasks SET specialist = ? WHERE id = ?", specialist, tid)
     first = (t.spec.strip().splitlines() or [""])[0][:120]
     by = f" by {t.origin}" if t.origin else ""
     pref = f" (prefer {t.agent})" if t.agent else ""
-    db.log_append(tid, "daemon", f"enqueued in {t.project}{by}{pref}: {first}")
-    return {"id": tid, "state": "pending"}
+    db.log_append(tid, "daemon", f"enqueued in {t.project}{by}{pref}: {first}" + (f" (as {specialist})" if specialist else ""))
+    issue = _attach(tid, t.issue, t.origin)
+    return {"id": tid, "state": "pending", "issue": issue}
 
 
 @app.post("/advise", dependencies=[Depends(_auth)])
@@ -325,12 +383,13 @@ def _chat_lanes(agent_id: str) -> int:
     """Lanes a chat agent table should run: one per chat agent that is open plus a spare, so the next one (a fresh
     Home chat after this one joined a project) starts at once. The worker sizes itself to this like to any count
     set from the app."""
-    return max(2, min(32, sessions.chats_live(agent_id) + 1))
+    return max(2, min(32, sessions.side_live(agent_id) + 1))
 
 
 @app.post("/register", dependencies=[Depends(_auth)])
 def register(r: Register) -> dict[str, Any]:
-    row = db.agent_register(r.agent_id, r.host, r.capabilities, r.capacity, r.provider, r.model, r.effort, r.configured, r.profile)
+    row = db.agent_register(r.agent_id, r.host, r.capabilities, r.capacity, r.provider, r.model, r.effort, r.configured, r.profile,
+                            r.context)
     if r.profile == sessions.CHAT_PROFILE:
         return {"ok": True, "desired_capacity": _chat_lanes(r.agent_id)}
     return {"ok": True, "desired_capacity": row["desired_capacity"] if row else None}
@@ -394,7 +453,17 @@ def _claimed(agent_id: str, t: Any, cfg: Any) -> dict[str, Any]:
         db.log_append(t["id"], "daemon", f"handoff to {agent_id}:\n{handoff.strip()}")
     rs = rulesets.resolve(load_current(), t["project"])
     db.attempt_update(aid, ruleset=rulesets.label(rs["name"], rs["intensity"]))
-    return {"task": dict(t), "attempt_id": aid, "classification": dict(cls) if cls else None,
+    specialist = None
+    if "specialist" in t.keys() and t["specialist"]:
+        try:
+            from .. import catalog
+            specialist = catalog.claim_payload(t["specialist"], t["project"])
+            if specialist:
+                db.log_append(t["id"], "daemon", f"working as {specialist['name']}"
+                              + (f" with skills {', '.join(specialist['skills'])}" if specialist["skills"] else ""))
+        except Exception as e:
+            db.log_append(t["id"], "daemon", f"specialist {t['specialist']} could not be loaded: {e}")
+    return {"task": dict(t), "attempt_id": aid, "classification": dict(cls) if cls else None, "specialist": specialist,
             "handoff": handoff, "ruleset": rs, "hub_ssh": cfg.get("daemon.hub_ssh") or cfg.get("daemon.spark_ssh", ""),
             "spark_ssh": cfg.get("daemon.hub_ssh") or cfg.get("daemon.spark_ssh", "")}
 
@@ -413,11 +482,13 @@ def complete(c: Complete) -> dict[str, Any]:
     cls = dict(cls_row) if cls_row else None
     agent = t["claimed_by"] or "unknown"
 
-    if t["kind"] == "session" and (sessions.get(c.task_id) or {}).get("role") == "chat":
+    side = (sessions.get(c.task_id) or {}).get("role") if t["kind"] == "session" else None
+    if side in sessions.SIDE:
         ok = c.outcome == "pass"
+        what = "chat agent" if side == "chat" else "shell"
         db.attempt_finish(c.attempt_id, "pass" if ok else "error", verifier_log=c.log)
         db.task_set_state(c.task_id, "done" if ok else "failed", claimed_by=None, lease_expires=None)
-        db.log_append(c.task_id, "daemon", "chat agent closed" if ok else f"chat agent stopped with an error: {(c.log or '')[:200]}")
+        db.log_append(c.task_id, "daemon", f"{what} closed" if ok else f"{what} stopped with an error: {(c.log or '')[:200]}")
         return {"ok": True, "verified": False, "state": "done" if ok else "failed"}
     if c.outcome == "pass" and not c.branch and t["kind"] == "session" and (sessions.get(c.task_id) or {}).get("lead"):
         db.attempt_finish(c.attempt_id, "pass", verifier_log=c.log)
@@ -613,7 +684,8 @@ def profiles_list() -> dict[str, Any]:
 def profiles_wanted() -> dict[str, Any]:
     """The `[agents.*]` tables the profiled projects need on the machine running the app; `ui_server.materialize`
     writes them into that machine's worker.toml."""
-    return {"tables": profiles.wanted(load_current())}
+    cfg = load_current()
+    return {"tables": profiles.wanted(cfg), "harnesses": profiles.wanted_harnesses(cfg)}
 
 
 @app.post("/profiles", dependencies=[Depends(_auth)])
@@ -623,7 +695,7 @@ def profile_set(b: ProfileIn) -> dict[str, Any]:
     from ..config import config_path
     cfg = load_current()
     try:
-        new = profiles.normalize(b.name, {"note": b.note, "lead": b.lead, "coders": b.coders})
+        new = profiles.normalize(b.name, {"note": b.note, "lead": b.lead, "coders": b.coders}, cfg)
     except profiles.ProfileError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     current = profiles.get(cfg, b.name)
@@ -794,12 +866,18 @@ def _chat_view(t: dict[str, Any], **extra: Any) -> dict[str, Any]:
             "agent": s.get("agent"), "host": s.get("host"), "tmux": s.get("tmux"), **extra}
 
 
+def _chat_definition(cfg: Any, role: dict[str, Any]) -> dict[str, Any]:
+    """The chat agent's definition as a worker needs it: the keys of an agent table, its endpoint resolved."""
+    return profiles.table_fields(cfg, {k: v for k, v in role.items() if k != "error"})
+
+
 def _chat_create(project: str, host: str | None, repo: str = "") -> dict[str, Any]:
     cfg = load_current()
     role = profiles.chat_role(cfg)
     name = "chat" if project == sessions.HOME else f"chat-{project}"[:40]
     tid = sessions.create(project, "Chat agent", None, repo, "HEAD", _chat_agent(host), "auto", name=name,
-                          origin="app", persistent=True, role="chat", model=role.get("model"), effort=role.get("effort"))
+                          origin="app", persistent=True, role="chat", model=role.get("model"), effort=role.get("effort"),
+                          definition=_chat_definition(cfg, role))
     dispatcher.route_now(tid)
     return dict(db.task_get(tid))
 
@@ -841,13 +919,14 @@ def chat_project(name: str, b: ChatIn) -> dict[str, Any]:
     if live:
         return _chat_view(live, created=False, reopened=False)
     ended = sessions.find_chat(name, include_ended=True)
-    if ended and ended["session"].get("claude_session_id"):
+    role = profiles.chat_role(cfg)
+    same = bool(ended) and ((ended["session"].get("definition") or {}).get("adapter") or "claude_code") == role["adapter"]
+    if ended and ended["session"].get("claude_session_id") and same:  # a conversation belongs to the harness that held it
         tid = ended["id"]
-        role = profiles.chat_role(cfg)
         db.run("UPDATE tasks SET attempts = 0 WHERE id = ?", tid)
         sessions.drop_untaken_commands(tid)
         sessions.update(tid, turn="starting", attention=None, tmux=None, unread=0, resume=True, agent=_chat_agent(b.host),
-                        model=role.get("model"), effort=role.get("effort"))
+                        model=role.get("model"), effort=role.get("effort"), definition=_chat_definition(cfg, role))
         db.task_set_state(tid, "classified", claimed_by=None, lease_expires=None)
         db.log_append(tid, "daemon", "chat agent reopened with its conversation")
         dispatcher.route_now(tid)
@@ -855,6 +934,40 @@ def chat_project(name: str, b: ChatIn) -> dict[str, Any]:
     for t in sessions.chats(name, include_ended=True):  # ones that ended before Claude Code ever started: nothing to resume
         db.task_delete(t["id"])
     return _chat_view(_chat_create(name, b.host, cfg.project(name).get("repo_path") or ""), created=True, reopened=False)
+
+
+class ShellIn(BaseModel):
+    project: str | None = None   # the workspace it opens in; none for Home
+    host: str | None = None
+
+
+@app.post("/shells", dependencies=[Depends(_auth)])
+def shell_open(b: ShellIn) -> dict[str, Any]:
+    """Open a plain shell as a tile: your own terminal on the machine the app runs on, in the project's local copy
+    when there is one. No agent runs in it and nothing it does is verified or merged."""
+    cfg = load_current()
+    project = b.project or sessions.HOME
+    if project != sessions.HOME and project not in (cfg.raw.get("projects") or {}):
+        raise HTTPException(status_code=404, detail="no such project")
+    if len(sessions.shells(project)) >= 8:
+        raise HTTPException(status_code=409, detail="eight shells are open in this workspace; close one first")
+    repo = "" if project == sessions.HOME else (cfg.project(project).get("repo_path") or "")
+    n = len(sessions.shells(project)) + 1
+    tid = sessions.create(project, "Shell", None, repo, "HEAD", _chat_agent(b.host), "auto", name=f"shell-{n}",
+                          origin="app", role="shell")
+    dispatcher.route_now(tid)
+    return _chat_view(dict(db.task_get(tid)), created=True)
+
+
+@app.post("/shells/{tid}/close", dependencies=[Depends(_auth)])
+def shell_close(tid: str) -> dict[str, Any]:
+    t = db.task_get(tid)
+    s = sessions.get(tid) if t else None
+    if not t or not s or s.get("role") != "shell":
+        raise HTTPException(status_code=404, detail="no such shell")
+    if t["state"] not in sessions.ENDED:
+        _chat_close(dict(t), "shell closed")
+    return {"ok": True, "id": tid}
 
 
 @app.get("/chats/{tid}/prompt", dependencies=[Depends(_auth)])
@@ -937,18 +1050,17 @@ def chat_start_project(tid: str, b: StartProject) -> dict[str, Any]:
 
 class SettingsIn(BaseModel):
     default_profile: str | None = None       # "" clears it
-    chat_model: str | None = None            # "" for Claude Code's own default
+    chat_model: str | None = None            # "" for the harness's own default
     chat_effort: str | None = None
+    chat: dict[str, Any] | None = None       # the chat agent's whole definition; replaces what is on file
 
 
 @app.get("/settings", dependencies=[Depends(_auth)])
 def settings_get() -> dict[str, Any]:
-    from ..workers import adapters
     cfg = load_current()
     role = profiles.chat_role(cfg)
-    return {"default_profile": profiles.default_profile(cfg), "chat": {"model": role.get("model"), "effort": role.get("effort"),
-                                                                       "error": role.get("error")},
-            "chat_efforts": list(adapters.EFFORTS.get("claude_code") or [])}
+    efforts = (profiles.known_harnesses(cfg).get(role["adapter"]) or {}).get("efforts") or []
+    return {"default_profile": profiles.default_profile(cfg), "chat": role, "chat_efforts": list(efforts)}
 
 
 @app.post("/settings", dependencies=[Depends(_auth)])
@@ -962,16 +1074,26 @@ def settings_set(b: SettingsIn) -> dict[str, Any]:
         if name and name not in profiles.listing(cfg):
             raise HTTPException(status_code=400, detail=f"no profile named {name}")
         tomledit.update_section(config_path(), "defaults", {"profile": name})
-    chat: dict[str, Any] = {}
-    if b.chat_model is not None:
-        chat["model"] = b.chat_model.strip() or None
-    if b.chat_effort is not None:
-        effort = b.chat_effort.strip() or None
-        if effort and effort not in (adapters.EFFORTS.get("claude_code") or []):
-            raise HTTPException(status_code=400, detail="effort for the chat agent is one of " + ", ".join(adapters.EFFORTS.get("claude_code") or []))
-        chat["effort"] = effort
-    if chat:
-        tomledit.update_section(config_path(), "chat", chat)
+    if b.chat is not None:
+        try:
+            role = profiles._role(b.chat, "chat", cfg, chat=True)
+        except profiles.ProfileError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        keep = {k: v for k, v in (cfg.raw.get("chat") or {}).items() if k == "enabled"}
+        tomledit.write_section(config_path(), "chat", {**keep, **{k: v for k, v in role.items() if v not in (None, "", [], {})}})
+    else:
+        chat: dict[str, Any] = {}
+        current = profiles.chat_role(cfg)
+        if b.chat_model is not None:
+            chat["model"] = b.chat_model.strip() or None
+        if b.chat_effort is not None:
+            effort = b.chat_effort.strip() or None
+            allowed = (profiles.known_harnesses(cfg).get(current["adapter"]) or {}).get("efforts") or adapters.EFFORTS.get("claude_code") or []
+            if effort and allowed and effort not in allowed:
+                raise HTTPException(status_code=400, detail="effort for the chat agent is one of " + ", ".join(allowed))
+            chat["effort"] = effort
+        if chat:
+            tomledit.update_section(config_path(), "chat", chat)
     load.cache_clear()
     return settings_get()
 
@@ -1128,11 +1250,33 @@ def session_add(sa: SessionAdd) -> dict[str, Any]:
             agent = lead_agent
         elif sa.agent == lead_agent or sa.agent not in profiles.agent_ids(pcfg, sa.project):
             agent = _session_coder(pcfg, sa.project, sa.agent) or lead_agent
+    specialist = None if sa.lead else _specialist(sa.specialist, sa.project)
+    scope = None
+    mode = profiles.session_mode(pcfg, sa.project, agent, sa.permission_mode)
+    if specialist:
+        from .. import catalog
+        found = catalog.find(specialist) or {}
+        if found.get("scoped"):
+            # Security testing: only against the project's declared targets, only on a harness that asks before it
+            # acts, with nothing approved for you, and only when you started it yourself.
+            if _is_agent(sa.origin) and not sa.approved:
+                raise HTTPException(status_code=403, detail=f"{specialist} needs the human's approval for every run: "
+                                                            "start it from its issue (hm_delegate with interactive=true) and they are asked.")
+            harness = _adapter_of(agent)
+            if harness not in ("claude_code", "codex") and (profiles.known_harnesses(pcfg).get(harness) or {}).get("kind") != "acp":
+                raise HTTPException(status_code=400, detail=f"{specialist} runs on Claude Code, Codex or an ACP agent; {agent} is {harness}")
+            scope = catalog.scope(pcfg, sa.project)
+            mode = "ask"
     ids = []
     for i in range(max(1, min(sa.count, 12))):
         name = sa.name if (sa.name and sa.count == 1) else None
-        ids.append(sessions.create(sa.project, sa.spec, sa.acceptance, repo, sa.base_ref, agent, sa.permission_mode, name,
-                                   lead=sa.lead, origin=sa.origin, persistent=sa.persistent and sa.lead))
+        tid = sessions.create(sa.project, sa.spec, sa.acceptance, repo, sa.base_ref, agent, mode, name,
+                              lead=sa.lead, origin=sa.origin, persistent=sa.persistent and sa.lead, specialist=specialist, scope=scope)
+        if specialist:
+            db.run("UPDATE tasks SET specialist = ? WHERE id = ?", specialist, tid)
+        if not sa.lead:
+            _attach(tid, sa.issue if i == 0 else None, sa.origin)
+        ids.append(tid)
     return {"ids": ids, "id": ids[0], "state": "pending"}
 
 
@@ -1186,7 +1330,7 @@ def lead_get_or_create(b: LeadIn) -> dict[str, Any]:
         return {"id": existing["id"], "created": False, "state": existing["state"]}
     spec = (b.message or "").strip() or "Standing by for the human's first request."
     agent = profiles.lead_agent(load_current(), b.project) or "claude_code"
-    tid = sessions.create(b.project, spec, None, repo, "HEAD", agent, b.permission_mode,
+    tid = sessions.create(b.project, spec, None, repo, "HEAD", agent, profiles.session_mode(load_current(), b.project, agent, b.permission_mode),
                           name=f"lead-{b.project}"[:40], lead=True, origin="app", persistent=True)
     return {"id": tid, "created": True, "state": "pending"}
 
@@ -1244,9 +1388,12 @@ def session_get(tid: str) -> dict[str, Any]:
             "attempts": [dict(a) for a in db.attempts_for(tid)]}
 
 
-def _adapter_of(agent_id: str) -> str:
+def _adapter_of(agent_id: str, session: dict[str, Any] | None = None) -> str:
     """The CLI behind an agent id (`deep-lead` and `chat-laptop` run claude_code), which decides the keys that
-    approve and deny in its terminal."""
+    approve and deny in its terminal. A session that carries its own definition (the chat agent) says it itself."""
+    own = ((session or {}).get("definition") or {}).get("adapter")
+    if own:
+        return str(own)
     r = db.one("SELECT provider FROM agents WHERE agent_id = ?", agent_id)
     return (r["provider"] if r and r["provider"] else None) or agent_id
 
@@ -1292,7 +1439,7 @@ def session_send(tid: str, body: SessionSend) -> dict[str, Any]:
 def session_answer(tid: str, body: SessionAnswer) -> dict[str, Any]:
     s = _live_session(tid)
     att = s.get("attention") or {}
-    agent = _adapter_of(s.get("agent") or "claude_code")
+    agent = _adapter_of(s.get("agent") or "claude_code", s)
     cfg = load()
     cfg_keys = (cfg.get(f"sessions.keys.{agent}") or {})
     if att.get("kind") == "question" and body.choice in ("approve", "deny"):
@@ -1363,6 +1510,19 @@ def session_viewed(tid: str) -> dict[str, Any]:
     return {"ok": True}
 
 
+def _outside_scope(s: dict[str, Any], text: str) -> list[str]:
+    """For a security-testing session: the hosts `text` names that the project did not declare as targets."""
+    if s.get("scope") is None:
+        return []
+    from .. import catalog
+    return catalog.out_of_scope(text, [str(t) for t in s.get("scope") or []])
+
+
+def _scope_message(s: dict[str, Any], outside: list[str]) -> str:
+    return (f"Refused by Hiveswarm: {', '.join(outside)} is outside this project's declared targets "
+            f"({', '.join(s.get('scope') or []) or 'none'}). Test only those; if the target list is wrong, say so and stop.")
+
+
 @app.post("/sessions/{tid}/event", dependencies=[Depends(_auth)])
 def session_event(tid: str, ev: SessionEvent) -> dict[str, Any]:
     s = sessions.get(tid)
@@ -1377,14 +1537,14 @@ def session_event(tid: str, ev: SessionEvent) -> dict[str, Any]:
     decision: dict[str, Any] = {}
     if ev.kind == "started":
         # a chat agent opens at its own prompt and waits; everything else starts on the task it was given
-        fields.update(turn="idle" if s.get("role") == "chat" else "working", started_at=db.now(), attention=None)
+        fields.update(turn="idle" if s.get("role") in sessions.SIDE else "working", started_at=db.now(), attention=None)
         db.log_append(tid, f"{agent}:status", ev.summary or f"session started in tmux {ev.tmux or ''}".strip())
     elif ev.kind == "turn":
         turn = ev.turn or "working"
         fields["turn"] = turn
         if turn == "idle":
             fields["turns"] = int(s.get("turns", 0)) + 1
-            if s.get("role") == "chat":  # a chat agent at its prompt is not something that needs you
+            if s.get("role") in sessions.SIDE:  # a chat agent or a shell at its prompt is not something that needs you
                 fields["attention"] = None
             else:
                 fields["attention"] = {"kind": "input", "summary": ev.summary or "finished its turn and is waiting for you",
@@ -1403,9 +1563,19 @@ def session_event(tid: str, ev: SessionEvent) -> dict[str, Any]:
             cmd = str(ev.tool_input or "")
         fields["asks"] = int(s.get("asks", 0)) + 1
         risk, source = sessions.classify_risk(agent, ev.tool or "tool", cmd or summary)
-        if sessions.auto_approve_allowed(agent, s.get("permission_mode", "auto"), risk):
+        outside = _outside_scope(s, cmd or summary)
+        if outside:
+            # security testing: an action that names a host the project did not declare never reaches you
+            msg = _scope_message(s, outside)
             if not ev.can_decide:
-                cli = _adapter_of(agent)
+                cli = _adapter_of(agent, s)
+                sessions.enqueue_command(tid, "keys", {"keys": sessions.keys_for(cli, "deny", load().get(f"sessions.keys.{cli}") or {})}, s.get("host"))
+            fields["turn"] = "working"
+            decision = {"decision": "deny", "message": msg, "risk": "high"}
+            db.log_append(tid, "daemon", f"refused (outside the declared targets: {', '.join(outside)}): {summary}"[:400])
+        elif sessions.auto_approve_allowed(agent, s.get("permission_mode", "auto"), risk):
+            if not ev.can_decide:
+                cli = _adapter_of(agent, s)
                 keys = sessions.keys_for(cli, "approve", load().get(f"sessions.keys.{cli}") or {})
                 sessions.enqueue_command(tid, "keys", {"keys": keys}, s.get("host"))
             fields["auto_approved"] = int(s.get("auto_approved", 0)) + 1
@@ -1425,6 +1595,15 @@ def session_event(tid: str, ev: SessionEvent) -> dict[str, Any]:
                                "options": ev.options or [], "since": db.now()}
         opts = ("  options: " + " | ".join(ev.options)) if ev.options else ""
         db.log_append(tid, "daemon", f"question for you: {(ev.question or ev.summary or '')[:300]}{opts}"[:600])
+    elif ev.kind == "scope":
+        # asked before every command and fetch of a security-testing session, whatever its permission mode
+        text = json.dumps(ev.tool_input) if isinstance(ev.tool_input, (dict, list)) else str(ev.tool_input or "")
+        outside = _outside_scope(s, text)
+        if outside:
+            db.log_append(tid, "daemon", f"refused (outside the declared targets: {', '.join(outside)}): "
+                                         f"{sessions.summarize_command(ev.tool or 'tool', ev.tool_input)}"[:400])
+            return {"ok": True, "decision": "deny", "message": _scope_message(s, outside)}
+        return {"ok": True, "decision": "pass"}
     elif ev.kind == "usage_limit":
         fields["turn"] = "waiting"
         fields["attention"] = {"kind": "usage_limit", "summary": ev.summary or f"{agent} hit a usage limit",
@@ -1618,7 +1797,7 @@ def task_diff(tid: str) -> dict[str, Any]:
 
 
 @app.post("/tasks/{tid}/merge", dependencies=[Depends(_auth)])
-def task_merge(tid: str, acknowledge_untested: bool = False) -> dict[str, Any]:
+def task_merge(tid: str, acknowledge_untested: bool = False, by: str | None = None) -> dict[str, Any]:
     t = db.task_get(tid)
     if not t:
         raise HTTPException(status_code=404, detail="no such task")
@@ -1645,6 +1824,7 @@ def task_merge(tid: str, acknowledge_untested: bool = False) -> dict[str, Any]:
         db.flags_clear(tid, "untested")
         db.log_append(tid, "daemon", "merged although untested (acknowledged by the reviewer)")
     db.log_append(tid, "daemon", f"merged {branch} into {cur}")
+    tracker.merged(tid, work._who(by))
     return {"ok": True, "into": cur, "output": r.stdout.strip()[:500]}
 
 

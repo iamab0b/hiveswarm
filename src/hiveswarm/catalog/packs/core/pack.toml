@@ -1,0 +1,78 @@
+title = "Core engineering"
+description = "Planning, architecture, review, tests, builds, refactoring, docs and performance: the specialists most projects want."
+source = "https://github.com/affaan-m/ECC"
+license = "MIT"
+revision = "4adeee6732a12d1540f49a4d50a38ce8c97f9a53"
+notice = "Role cards and skills from ECC by Affaan Mustafa, MIT license, copied unchanged; see LICENSE in this folder."
+
+[specialists.planner]
+roles = ["planning"]
+skills = ["search-first"]
+harness = "claude_code"
+model = "opus"
+
+[specialists.architect]
+roles = ["architecture", "planning"]
+skills = ["architecture-decision-records", "api-design", "backend-patterns"]
+harness = "claude_code"
+model = "opus"
+
+[specialists.code-reviewer]
+roles = ["review"]
+skills = ["coding-standards", "error-handling"]
+harness = "claude_code"
+model = "sonnet"
+
+[specialists.silent-failure-hunter]
+roles = ["review"]
+skills = ["error-handling"]
+harness = "claude_code"
+model = "sonnet"
+
+[specialists.tdd-guide]
+roles = ["testing"]
+skills = ["tdd-workflow", "verification-loop"]
+harness = "claude_code"
+model = "sonnet"
+
+[specialists.e2e-runner]
+roles = ["testing", "frontend"]
+skills = ["e2e-testing"]
+harness = "claude_code"
+model = "sonnet"
+
+[specialists.build-error-resolver]
+roles = ["build"]
+skills = ["verification-loop"]
+harness = "claude_code"
+model = "sonnet"
+
+[specialists.refactor-cleaner]
+roles = ["refactor"]
+skills = ["coding-standards"]
+harness = "claude_code"
+model = "sonnet"
+
+[specialists.code-simplifier]
+roles = ["refactor"]
+skills = ["coding-standards"]
+harness = "claude_code"
+model = "sonnet"
+
+[specialists.doc-updater]
+roles = ["docs"]
+skills = []
+harness = "claude_code"
+model = "haiku"
+
+[specialists.performance-optimizer]
+roles = ["performance"]
+skills = ["backend-patterns", "frontend-patterns"]
+harness = "claude_code"
+model = "sonnet"
+
+[specialists.database-reviewer]
+roles = ["data", "review"]
+skills = ["postgres-patterns", "database-migrations"]
+harness = "claude_code"
+model = "sonnet"

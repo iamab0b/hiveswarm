@@ -81,6 +81,48 @@ def _on_roster(agent_id: str, names: list[str], providers: dict[str, str]) -> bo
     return agent_id in names or providers.get(agent_id, agent_id) in names
 
 
+RESERVE_TOKENS = 6000  # room a harness needs beside the task text: its own instructions, the first files, a reply
+
+
+def tokens_needed(task: Any) -> int:
+    """A floor for the context a task needs: its text at about 3.5 characters a token, plus a reserve."""
+    text = (task["spec"] or "") + (task["acceptance"] or "")
+    return int(len(text) / 3.5) + RESERVE_TOKENS
+
+
+def contexts(alive: list[Any] | None = None) -> dict[str, int]:
+    """The context length of each agent whose definition states one (hub lanes: `[workers.<name>] context`)."""
+    out: dict[str, int] = {}
+    for a in (alive if alive is not None else db.agents_alive()):
+        if "context" in a.keys() and a["context"]:
+            out[a["agent_id"]] = int(a["context"])
+    cfg = load()
+    for name in (prime_agent.AGENT, local_direct.AGENT):
+        v = cfg.get(f"workers.{name}.context")
+        if v:
+            out[name] = int(v)
+    return out
+
+
+def _context_filter(task: Any, candidates: list[str], alive: list[Any]) -> list[str]:
+    """Leave out the agents whose model cannot hold the task. An agent that states no context length is assumed
+    to fit; when none fits, the one with the most room gets it and the log says so."""
+    ctx = contexts(alive)
+    if not any(c in ctx for c in candidates):
+        return candidates
+    need = tokens_needed(task)
+    small = [c for c in candidates if c in ctx and ctx[c] < need]
+    if not small:
+        return candidates
+    kept = [c for c in candidates if c not in small]
+    note = f"context: about {need} tokens needed, so not " + ", ".join(f"{c} ({ctx[c]})" for c in small)
+    if not kept:
+        kept = [max(small, key=lambda c: ctx[c])]
+        note = f"context: about {need} tokens needed and no agent states that much; using {kept[0]} ({ctx[kept[0]]})"
+    REASONS[task["id"]] = (REASONS[task["id"]] + "; " if task["id"] in REASONS else "") + note
+    return kept
+
+
 def choose(task: Any, cls: dict[str, Any] | None, busy: set[str] | None = None) -> str | None:
     global _cursor
     busy = busy or set()
@@ -104,6 +146,7 @@ def choose(task: Any, cls: dict[str, Any] | None, busy: set[str] | None = None) 
 
     if not candidates:
         candidates = [prime_agent.AGENT] if prime_agent.available() else [local_direct.AGENT]
+    candidates = _context_filter(task, candidates, alive)
 
     tried = {a["agent"] for a in db.attempts_for(task["id"]) if a["outcome"] in ("fail", "error", "timeout")}
     preferred = task["preferred_agent"] if "preferred_agent" in task.keys() else None

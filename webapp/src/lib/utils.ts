@@ -60,15 +60,23 @@ export function isChatAgent(agent?: string | null): boolean {
   return !!agent && (agent === "chat" || agent.startsWith("chat-"));
 }
 
-export type TileRole = "chat" | "lead" | "session" | "task";
+export type TileRole = "chat" | "lead" | "session" | "task" | "shell";
 
-/** What a task is in a workspace: the chat agent, the lead, an agent in its own terminal, or headless work. */
+/** What a task is in a workspace: the chat agent, the lead, an agent in its own terminal, headless work, or a
+ *  plain shell of your own. */
 export function roleOf(t: Task): TileRole {
   if (t.kind !== "session") return "task";
   const s = sessionOf(t);
   if (s.role === "chat") return "chat";
+  if (s.role === "shell") return "shell";
   if (s.lead) return "lead";
   return "session";
+}
+
+/** A chat agent or a shell: a terminal that belongs to you, not work the swarm is doing. */
+export function isSide(t: Task): boolean {
+  const r = roleOf(t);
+  return r === "chat" || r === "shell";
 }
 
 /** Attention that calls for the human: everything but an agent sitting at its own prompt. */

@@ -19,6 +19,7 @@ import httpx
 
 from .. import netlog
 from . import adapters
+from . import harness as harnesses
 from .session_host import SessionHost, hook_settings, kill_window, window_alive
 
 log = logging.getLogger("hiveswarm.worker")
@@ -58,10 +59,12 @@ def agent_profile(agent_id: str, acfg: dict[str, Any], session_host: bool) -> di
     caps = list(adapters.CAPABILITIES.get(adapter_name, []))
     if session_host:
         caps.append("sessions")
-    if acfg.get("effort") and adapter_name not in adapters.EFFORT_FLAGS:
+    declared = getattr(adapters.ADAPTERS[adapter_name], "harness", None) is not None
+    if acfg.get("effort") and adapter_name not in adapters.EFFORT_FLAGS and not declared:
         log.info("%s: the %s CLI has no effort setting; `effort` is ignored", agent_id, adapter_name)
     return {"caps": caps, "provider": adapter_name, "configured": max(0, int(acfg.get("concurrency", 1))),
-            "model": acfg.get("model"), "effort": acfg.get("effort"), "profile": acfg.get("profile") or None}
+            "model": acfg.get("model"), "effort": acfg.get("effort"), "profile": acfg.get("profile") or None,
+            "context": int(acfg["context"]) if str(acfg.get("context") or "").isdigit() else None}
 
 
 CHAT_PROFILE = "_chat"
@@ -73,23 +76,36 @@ def chat_agent_id(host: str) -> str:
     return f"chat-{slug}" if slug else "chat"
 
 
-def chat_acfg(cfg: dict[str, Any]) -> dict[str, Any]:
-    """How this machine runs its chat agent: Claude Code with the sign-in and settings of the machine's own
-    `[agents.claude_code]` table (or the first table on that adapter), overridden by an optional `[chat]` table.
-    The model and effort are not here: they are one setting on the hub and come with each chat session."""
+CHAT_BUILTIN = ("claude_code", "codex")
+
+
+def chat_capable(adapter: str) -> bool:
+    """Whether a harness can be the chat agent here: Claude Code, Codex, or a declared ACP harness."""
+    fn = adapters.ADAPTERS.get(adapter)
+    return adapter in CHAT_BUILTIN or (getattr(fn, "harness", None) or {}).get("kind") == "acp"
+
+
+def chat_acfg(cfg: dict[str, Any], definition: dict[str, Any] | None = None) -> dict[str, Any]:
+    """How this machine runs its chat agent: the harness the hub's definition names (Claude Code when it names
+    none), with the sign-in and settings of the machine's own table for that harness (`[agents.claude_code]`, or the
+    first table on it), overridden by an optional `[chat]` table here and then by the definition itself. The model,
+    effort and the rest of the definition are one setting on the hub and come with each chat session."""
+    definition = {k: v for k, v in (definition or {}).items() if v not in (None, "", [], {})}
+    adapter = str(definition.get("adapter") or "claude_code")
     agents = cfg.get("agents") or {}
     base: dict[str, Any] = {}
-    t = agents.get("claude_code")
-    if isinstance(t, dict) and t.get("adapter", "claude_code") == "claude_code" and not t.get("profile"):
+    t = agents.get(adapter)
+    if isinstance(t, dict) and t.get("adapter", adapter) == adapter and not t.get("profile"):
         base = t
     else:
         for name, t in agents.items():
-            if isinstance(t, dict) and t.get("adapter", name) == "claude_code" and not t.get("profile"):
+            if isinstance(t, dict) and t.get("adapter", name) == adapter and not t.get("profile"):
                 base = t
                 break
     out = {k: v for k, v in base.items() if k not in _CHAT_SKIP and not isinstance(v, dict)}
-    out.update({k: v for k, v in (cfg.get("chat") or {}).items() if k not in _CHAT_SKIP})
-    out["adapter"] = "claude_code"
+    out.update({k: v for k, v in (cfg.get("chat") or {}).items() if k not in _CHAT_SKIP and k != "adapter"})
+    out.update(definition)
+    out["adapter"] = adapter
     return out
 
 
@@ -104,8 +120,21 @@ def implicit_agents(cfg: dict[str, Any], host: str, session_host: bool) -> dict[
     enabled = (cfg.get("chat") or {}).get("enabled")
     serves_claude = not agents or any(isinstance(a, dict) and a.get("adapter", n) == "claude_code" and a.get("enabled", True) is not False
                                       for n, a in agents.items())
-    if session_host and enabled is not False and (serves_claude or enabled is True) and shutil.which("claude"):
-        out[chat_agent_id(host)] = {"caps": ["sessions", "chat"], "provider": "claude_code", "configured": 2,
+    if not session_host or enabled is False:
+        return out
+    provider = None
+    if (serves_claude or enabled is True) and shutil.which("claude"):
+        provider = "claude_code"
+    elif not shutil.which("claude"):
+        # A machine without Claude Code still gets a chat agent when it has another harness that can be one: Codex,
+        # or an ACP agent declared under [harnesses.*]. Which of them runs is the hub's setting, sent with each chat.
+        served = {str(a.get("adapter", n)) for n, a in agents.items() if isinstance(a, dict) and a.get("enabled", True) is not False}
+        for name in sorted(adapters.ADAPTERS, key=lambda n: (n != "codex", n)):
+            if chat_capable(name) and (not agents or name in served or enabled is True) and shutil.which(adapters.BINARIES.get(name, name)):
+                provider = name
+                break
+    if provider:
+        out[chat_agent_id(host)] = {"caps": ["sessions", "chat"], "provider": provider, "configured": 2,
                                     "model": None, "effort": None, "profile": CHAT_PROFILE}
     return out
 
@@ -252,6 +281,57 @@ def _commit_and_push(mirror: Path, wt: Path, task_id: str) -> tuple[str | None, 
     return branch, stat
 
 
+SKILLS_DIR = ".hiveswarm/skills"
+
+
+def worker_mcp_config(cfg: dict[str, Any], task: dict[str, Any], acfg: dict[str, Any] | None = None) -> str:
+    """The MCP servers of a headless run: Hiveswarm's own in the worker role (the issue tracker and mail, nothing
+    that dispatches or merges), then the ones the agent's definition names."""
+    binary = shutil.which("hiveswarm-mcp")
+    servers: dict[str, Any] = {}
+    if binary:
+        servers["hiveswarm"] = {"type": "stdio", "command": binary, "args": [], "env": {
+            "HIVESWARM_URL": cfg.get("daemon_url") or os.environ.get("HIVESWARM_URL") or "http://127.0.0.1:7778",
+            "HIVESWARM_TOKEN": cfg.get("token") or os.environ.get("HIVESWARM_TOKEN") or "",
+            "HIVESWARM_ROLE": "worker", "HIVESWARM_TASK": task["id"], "HIVESWARM_PROJECT": task["project"],
+            "HIVESWARM_ORIGIN": f"worker {task['id'][:8]}"}}
+    own = (acfg or {}).get("mcp_servers")
+    for name, s in (own.items() if isinstance(own, dict) else []):
+        if name != "hiveswarm" and isinstance(s, dict) and s.get("command"):
+            servers[str(name)] = {"type": "stdio", "command": str(s["command"]), "args": [str(a) for a in s.get("args") or []],
+                                  "env": {str(k): str(v) for k, v in (s.get("env") or {}).items()}}
+    return json.dumps({"mcpServers": servers}) if servers else ""
+
+
+def specialist_setup(wt: Path, mirror: Path, spec: dict[str, Any]) -> str:
+    """Give one run its specialist: write the specialist's skills into the worktree (in a folder git never adds) and
+    return its role card for the top of the prompt. Nothing is installed for any other run."""
+    skills = spec.get("skills") or {}
+    card = str(spec.get("card") or "").strip()
+    if not skills:
+        return card
+    try:
+        common = _git("rev-parse", "--git-common-dir", cwd=str(wt), check=False).stdout.strip()
+        info = (Path(common) if os.path.isabs(common) else Path(wt) / common) / "info"
+        info.mkdir(parents=True, exist_ok=True)
+        exclude = info / "exclude"
+        have = exclude.read_text() if exclude.exists() else ""
+        if ".hiveswarm/" not in have.split():
+            exclude.write_text(have.rstrip("\n") + ("\n" if have.strip() else "") + ".hiveswarm/\n")
+        for name, files in skills.items():
+            for rel, text in (files if isinstance(files, dict) else {"SKILL.md": str(files)}).items():
+                p = (Path(wt) / SKILLS_DIR / name / rel).resolve()
+                if Path(wt).resolve() not in p.parents:
+                    continue
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(text)
+    except Exception as e:
+        log.warning("could not write the specialist's skills into %s: %s", wt, e)
+        return card
+    return (card + f"\n\nYour skills are in `{SKILLS_DIR}/` in this directory (one folder each, never committed). "
+                   "Read a skill's SKILL.md before you do the kind of work its description names.")
+
+
 def _heartbeat_loop(client: Client, agent_id: str, task_id: str, stop: threading.Event,
                     cancel: threading.Event) -> None:
     while not stop.wait(15):
@@ -292,13 +372,24 @@ def run_session_task(client: Client, cfg: dict[str, Any], agent_id: str, claim: 
     hb = threading.Thread(target=_heartbeat_loop, args=(client, agent_id, task["id"], stop, cancel), daemon=True)
     hb.start()
     live_ref: dict[str, Any] = {}
-    if sess.get("role") == "chat":
+    task["specialist"] = claim.get("specialist")
+    if sess.get("role") in ("chat", "shell"):
         # A chat agent has no repository: it runs in a directory of its own (kept, so `claude --resume` finds the
-        # conversation again) and ends without a branch.
-        home = chat_dir(root, task["id"])
+        # conversation again) and ends without a branch. A shell is the user's own terminal: it opens in the
+        # project's local copy when this machine keeps one, else in the home directory.
+        shell = sess.get("role") == "shell"
+        home = shell_dir(cfg, task["project"]) if shell else chat_dir(root, task["id"])
         try:
             home.mkdir(parents=True, exist_ok=True)
-            acfg = {**acfg, "model": sess.get("model"), "effort": sess.get("effort")}
+            if shell:
+                acfg = {"adapter": "shell"}
+            else:
+                acfg = chat_acfg(cfg, sess.get("definition") or {"model": sess.get("model"), "effort": sess.get("effort")})
+                binary = acfg.get("binary") or adapters.BINARIES.get(acfg["adapter"], acfg["adapter"])
+                if acfg["adapter"] not in adapters.ADAPTERS or not chat_capable(acfg["adapter"]) or not shutil.which(str(binary)):
+                    raise RuntimeError(f"the chat agent is set to run on {acfg['adapter']}, which this machine ({socket.gethostname()}) "
+                                       f"does not have ({binary} is not on PATH or the harness is not declared); "
+                                       "change it under Control → Profiles → Chat agent")
             log.info("chat %s: starting on %s", task["id"], agent_id)
             outcome = SESSION_HOST.run_session(agent_id, acfg, task, sess, aid, home, home, ship, cancel)
             log.info("chat %s: %s", task["id"], outcome)
@@ -319,6 +410,8 @@ def run_session_task(client: Client, cfg: dict[str, Any], agent_id: str, claim: 
             mirror = _ensure_mirror(root, task["project"], remote)
             wt = _worktree(root, mirror, task["id"], task["base_ref"], keep=bool(sess.get("resume")))
         log.info("session %s: %s starting in %s", task["id"], agent_id, wt)
+        if (task.get("specialist") or {}).get("card") and not sess.get("resume"):
+            task["specialist_card"] = specialist_setup(wt, mirror, task["specialist"])
         watch_stop = threading.Event()
         threading.Thread(target=adapters.watch_changes, args=(str(wt), ship.emit, watch_stop), daemon=True).start()
         try:
@@ -341,6 +434,17 @@ def run_session_task(client: Client, cfg: dict[str, Any], agent_id: str, claim: 
         ship.close()
 
 
+def shell_dir(cfg: dict[str, Any], project: str) -> Path:
+    """Where a shell tile opens: the project's local copy on this machine when there is one, else the home directory."""
+    if project and project != "_home":
+        from .local_copy import DEFAULT_ROOT
+        raw = cfg.get("local_projects", DEFAULT_ROOT)
+        base = Path(os.path.expanduser(raw or DEFAULT_ROOT))
+        if raw and (base / project).is_dir():
+            return (base / project).resolve()
+    return Path.home()
+
+
 def chat_dir(root: Path, tid: str) -> Path:
     """Where a chat agent runs. It sits beside the task worktrees so a `sandbox_wrapper`, which only lets agents
     run under `worktrees/`, accepts it; the name cannot collide with a task id."""
@@ -353,33 +457,35 @@ def _end_session(client: Client, task: dict[str, Any], aid: str, agent_id: str, 
     hub's record is used only when that is unknown, because a session reopened in the meantime has a new one there."""
     win = None
     lead = False
-    chat = False
+    role = None
     home = False
     try:
         got = client.get(f"/sessions/{task['id']}")
         sess_now = got["session"] or {}
         win = sess_now.get("tmux")
         lead = bool(sess_now.get("lead"))
-        chat = sess_now.get("role") == "chat"
+        role = sess_now.get("role")
         home = (got.get("task") or {}).get("project") == "_home"
     except Exception:
-        chat = _session_of(task).get("role") == "chat"
+        role = _session_of(task).get("role")
     if own_win:
         win = own_win
-    if chat:
+    if role in ("chat", "shell"):
         # No branch and no verdict. A Home chat that was closed leaves nothing; a project's keeps its directory so
-        # it can be reopened with its conversation.
-        ship.emit("status", "chat agent closed" if outcome != "exited" else "chat agent exited with an error")
+        # it can be reopened with its conversation. A shell leaves the directory it ran in exactly as it is.
+        what = "chat agent" if role == "chat" else "shell"
+        failed = outcome == "exited" and role == "chat"  # a shell that ends with a non-zero code just ended
+        ship.emit("status", f"{what} exited with an error" if failed else f"{what} closed")
         ship.close()
         if outcome != "cancelled":
             try:
-                client.post("/complete", {"task_id": task["id"], "attempt_id": aid, "outcome": "error" if outcome == "exited" else "pass",
-                                          "log": "Claude Code exited with a non-zero code" if outcome == "exited" else "chat agent closed"})
+                client.post("/complete", {"task_id": task["id"], "attempt_id": aid, "outcome": "error" if failed else "pass",
+                                          "log": "the agent exited with a non-zero code" if failed else f"{what} closed"})
             except Exception as e:
-                log.warning("chat %s: could not report the end: %s", task["id"], e)
+                log.warning("%s %s: could not report the end: %s", what, task["id"], e)
         if win:
             kill_window(win)
-        if home and outcome == "cancelled":
+        if role == "chat" and home and outcome == "cancelled":
             shutil.rmtree(wt, ignore_errors=True)
         return
     if outcome == "cancelled":
@@ -447,7 +553,13 @@ def run_one(client: Client, cfg: dict[str, Any], agent_id: str, claim: dict[str,
     hub_ssh = cfg.get("hub_ssh") or cfg.get("spark_ssh") or claim.get("hub_ssh") or claim.get("spark_ssh") or ""
     remote = f"{hub_ssh}:{task['repo_path']}" if hub_ssh else task["repo_path"]
     adapter_cfg = (cfg.get("agents") or {}).get(agent_id, {})
-    adapter = adapters.ADAPTERS[adapter_cfg.get("adapter", agent_id)]
+    adapter = adapters.ADAPTERS.get(adapter_cfg.get("adapter", agent_id))
+    if adapter is None:
+        client.post("/complete", {"task_id": task["id"], "attempt_id": aid, "outcome": "error",
+                                  "log": f"{agent_id} runs on the {adapter_cfg.get('adapter', agent_id)} harness, which this worker "
+                                         "does not have (not built in, not a plugin, not declared under [harnesses.*])"})
+        return
+    spec = claim.get("specialist") or {}
 
     stop = threading.Event()
     cancel = adapters.cancel_event()
@@ -465,8 +577,13 @@ def run_one(client: Client, cfg: dict[str, Any], agent_id: str, claim: dict[str,
         watch_stop = threading.Event()
         threading.Thread(target=adapters.watch_changes, args=(str(wt), ship.emit, watch_stop), daemon=True).start()
         try:
+            if spec.get("card"):
+                handoff = specialist_setup(wt, mirror, spec) + "\n" + handoff
+                ship.emit("status", f"working as the {spec.get('name')} specialist")
+            adapters.set_run_env(harnesses.extra_env(adapter_cfg))
             res = adapter(task, str(wt), handoff, adapter_cfg, emit=ship.emit)
         finally:
+            adapters.set_run_env(None)
             watch_stop.set()
         secs = time.monotonic() - started
         if res.get("outcome") == "cancelled" or cancel.is_set():
@@ -540,6 +657,8 @@ def _adopt_sessions(client: Client, cfg: dict[str, Any], root: Path, host: str) 
         wt = root / "worktrees" / tid
         if sess.get("role") == "chat":
             mirror = wt = chat_dir(root, tid)
+        elif sess.get("role") == "shell":
+            mirror = wt = shell_dir(cfg, r["project"])
         agent = sess.get("agent") or r.get("claimed_by") or "agent"
         aid = ""
         try:
@@ -629,8 +748,10 @@ class LaneManager:
         self.lock = threading.Lock()
 
     def add_agent(self, agent_id: str, caps: list[str], provider: str, configured: int,
-                  model: str | None = None, effort: str | None = None, profile: str | None = None) -> None:
-        self.meta[agent_id] = {"caps": caps, "provider": provider, "configured": configured, "model": model, "effort": effort, "profile": profile}
+                  model: str | None = None, effort: str | None = None, profile: str | None = None,
+                  context: int | None = None) -> None:
+        self.meta[agent_id] = {"caps": caps, "provider": provider, "configured": configured, "model": model, "effort": effort,
+                               "profile": profile, "context": context}
         self.lanes.setdefault(agent_id, [])
 
     def count(self, agent_id: str) -> int:
@@ -641,7 +762,7 @@ class LaneManager:
         return _register(self.client, {"agent_id": agent_id, "host": self.host, "capabilities": m["caps"],
                                        "capacity": self.count(agent_id), "provider": m["provider"],
                                        "model": m.get("model"), "effort": m.get("effort"), "configured": m["configured"],
-                                       "profile": m.get("profile")})
+                                       "profile": m.get("profile"), "context": m.get("context")})
 
     def reload(self) -> list[str]:
         """Re-read worker.toml's `[agents.*]` tables and apply the difference: new profiles start lanes and
@@ -661,6 +782,12 @@ class LaneManager:
             self.cfg["_mtime"] = fresh.get("_mtime")
         with self.lock:
             self.cfg["chat"] = fresh.get("chat") or {}
+            if (fresh.get("harnesses") or {}) != (self.cfg.get("harnesses") or {}):
+                self.cfg["harnesses"] = fresh.get("harnesses") or {}
+                added, errors = harnesses.register(self.cfg["harnesses"])
+                changes.append("harnesses: " + (", ".join(added) or "none"))
+                for name, err in errors.items():
+                    log.warning("harness %s is not valid: %s", name, err)
         want: dict[str, dict[str, Any]] = {}
         for aid, acfg in new_agents.items():
             prof = agent_profile(aid, acfg, SESSION_HOST is not None)
@@ -686,12 +813,13 @@ class LaneManager:
             old = self.meta.get(aid)
             desired = desired_by_agent.get(aid)
             if old is None:
-                self.add_agent(aid, prof["caps"], prof["provider"], prof["configured"], prof["model"], prof["effort"], prof["profile"])
+                self.add_agent(aid, prof["caps"], prof["provider"], prof["configured"], prof["model"], prof["effort"], prof["profile"],
+                               prof.get("context"))
                 self.set_target(aid, int(desired) if desired is not None else prof["configured"])
                 self.register(aid)
                 changes.append(f"{aid} added ×{self.count(aid)}")
                 continue
-            diff = {k: prof[k] for k in ("model", "effort", "configured", "profile") if old.get(k) != prof[k]}
+            diff = {k: prof.get(k) for k in ("model", "effort", "configured", "profile", "context") if old.get(k) != prof.get(k)}
             if diff:
                 old.update(prof)
                 if "configured" in diff:
@@ -768,6 +896,12 @@ def main() -> None:
     extra = adapters.load_plugins()
     if extra:
         log.info("adapter plugins: %s", ", ".join(extra))
+    adapters.MCP_CONFIG = lambda task, acfg=None: worker_mcp_config(cfg, task, acfg)
+    declared, bad = harnesses.register(cfg.get("harnesses") or {})
+    if declared:
+        log.info("declared harnesses: %s", ", ".join(declared))
+    for name, err in bad.items():
+        log.warning("harness %s is not valid: %s", name, err)
     client = Client(cfg["daemon_url"], cfg.get("token") or os.environ.get("HIVESWARM_TOKEN"))
     host = socket.gethostname()
     poll = int(cfg.get("poll_seconds", 10))
@@ -822,9 +956,10 @@ def main() -> None:
         if prof is None:
             continue
         caps, adapter_name, cap = prof["caps"], prof["provider"], prof["configured"]
-        manager.add_agent(agent_id, caps, adapter_name, cap, prof["model"], prof["effort"], prof["profile"])
+        manager.add_agent(agent_id, caps, adapter_name, cap, prof["model"], prof["effort"], prof["profile"], prof.get("context"))
         ans = _register(client, {"agent_id": agent_id, "host": host, "capabilities": caps, "capacity": cap, "provider": adapter_name,
-                                 "model": prof["model"], "effort": prof["effort"], "configured": cap, "profile": prof["profile"]})
+                                 "model": prof["model"], "effort": prof["effort"], "configured": cap, "profile": prof["profile"],
+                                 "context": prof.get("context")})
         desired = ans.get("desired_capacity")
         if desired is not None and int(desired) != cap:
             log.info("%s: %d lanes in worker.toml, %d set from the app; using %d", agent_id, cap, int(desired), int(desired))

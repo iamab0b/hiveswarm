@@ -1,0 +1,24 @@
+Hiveswarm
+Copyright (c) Sahil Mehta and contributors. MIT license; see LICENSE.
+
+This distribution includes or draws on the following work by others.
+
+ECC (https://github.com/affaan-m/ECC), by Affaan Mustafa, MIT license.
+  The role cards and skills in src/hiveswarm/catalog/packs/core, .../languages and .../security-review are
+  copied unchanged from ECC at the revision recorded in each pack's pack.toml. ECC's license text is in the
+  LICENSE file of each of those folders. scripts/build-catalog.py rebuilds them from an ECC checkout.
+
+MetaGPT (https://github.com/FoundationAgents/MetaGPT), MIT license.
+  The order of work in the product-team pack (requirements, design, task breakdown, code, test) follows the
+  standard operating procedure MetaGPT describes. No MetaGPT code or prompts are included; the role cards
+  were written for Hiveswarm.
+
+i-have-adhd (https://github.com/ayghri/i-have-adhd), MIT license.
+  The chat agent's answering style is adapted from it.
+
+Ponytail (https://github.com/DietrichGebert/ponytail), MIT license.
+  The decision ladder in the Craft ruleset is adapted from it; see docs/craft.md.
+
+The security-testing pack was written for Hiveswarm. It names third-party scanners (nmap, nuclei, nikto,
+testssl.sh, sslyze, OWASP ZAP, semgrep, gitleaks, pip-audit, osv-scanner, trivy) that it expects you to install
+yourself; none of them is included.

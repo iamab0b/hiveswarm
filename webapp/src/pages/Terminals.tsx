@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Navigate, useNavigate, useParams } from "react-router-dom";
 import { toast } from "sonner";
 import { ApiError, api, leadApi } from "@/lib/api";
+import { connectApi } from "@/lib/work";
 import { useStore } from "@/lib/store";
 import type { Task } from "@/lib/types";
 import { HOME, isLive, isTerminal, loudAttention, roleOf } from "@/lib/utils";
@@ -150,7 +151,7 @@ export default function TerminalsPage() {
   }, [project, home.t, mine]);
   const lead = useMemo(() => (project ? mine.find((t) => roleOf(t) === "lead" && !isTerminal(t.state)) || null : null), [project, mine]);
   const agents = useMemo(() => {
-    if (!project) return [];
+    if (!project) return mine.filter((t) => roleOf(t) === "shell" && isLive(t)).sort((a, b) => a.created_at - b.created_at);
     const rank = (t: Task) => (loudAttention(t) ? 0 : t.kind === "session" ? 1 : 2);
     return mine.filter((t) => isLive(t) && roleOf(t) !== "chat" && roleOf(t) !== "lead").sort((a, b) => rank(a) - rank(b) || a.created_at - b.created_at);
   }, [project, mine]);
@@ -161,15 +162,15 @@ export default function TerminalsPage() {
 
   const chatAgent = agentRows.find((a) => a.profile === "_chat" && a.host === local?.hostname) || agentRows.find((a) => a.profile === "_chat");
   const noChatAgent = boot && !!local && !chatAgent?.alive;
-  const needs = "The chat agent runs on this machine's worker and needs tmux and Claude Code here. Start the engine (hm up), or see Subscriptions on the Control tab.";
+  const needs = "The chat agent runs on this machine's worker and needs tmux and its harness here (Claude Code unless you chose another under Control → Profiles). Start the engine (hm up), or see Connections on the Control tab.";
 
   let chatPlaceholder: React.ReactNode;
   if (!project) {
     chatPlaceholder = home.stuck
-      ? <Placeholder title="The chat agent stopped right after starting" hint="Claude Code closed twice in a row. Check its sign-in on the Control tab (Subscriptions), then try again." action={<Button size="sm" variant="primary" onClick={home.retry}>Try again</Button>} />
+      ? <Placeholder title="The chat agent stopped right after starting" hint="It closed twice in a row. Check its sign-in on the Control tab (Connections), then try again." action={<Button size="sm" variant="primary" onClick={home.retry}>Try again</Button>} />
       : home.error
         ? <Placeholder title="The chat agent could not start" hint={home.error} action={<Button size="sm" variant="secondary" onClick={home.retry}>Try again</Button>} />
-        : <Placeholder title="Starting the chat agent" hint={noChatAgent ? needs : "A fresh Claude Code session is opening. Chat, or paste a brief to start a project."} />;
+        : <Placeholder title="Starting the chat agent" hint={noChatAgent ? needs : "A fresh session is opening. Chat, or paste a brief to start a project."} />;
   } else {
     const ended = mine.some((t) => roleOf(t) === "chat" && isTerminal(t.state));
     chatPlaceholder = pchat.error
@@ -189,6 +190,7 @@ export default function TerminalsPage() {
   const paused = project ? projects[project]?.paused : false;
   const onStop = (t: Task) => {
     const role = roleOf(t);
+    if (role === "shell") { connectApi.closeShell(t.id).catch((e) => toast.error(String(e.message))); return; }
     if (role === "chat" || (t.kind !== "session")) { act.cancel(t); return; }
     setStop(t);
   };

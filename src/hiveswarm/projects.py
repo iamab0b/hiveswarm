@@ -110,6 +110,8 @@ def delete(name: str, purge: bool = False) -> dict[str, Any]:
         db.task_delete(t["id"])
     db.run("DELETE FROM directives WHERE project = ?", name)
     db.run("DELETE FROM project_local WHERE project = ?", name)
+    from . import tracker
+    tracker.forget_project(name)
     removed_repo = False
     if purge and repo_path:
         root = Path(os.path.expanduser(cfg.get("paths.projects_root", "~/repos"))).resolve()

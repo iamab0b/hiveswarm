@@ -234,3 +234,199 @@ CREATE TABLE IF NOT EXISTS advisors (
   host               TEXT,
   updated_at         INTEGER NOT NULL
 );
+
+-- ── the tracker: issues, goals, waves, pages, mail, the inbox ─────────────
+
+CREATE TABLE IF NOT EXISTS project_counters (
+  project      TEXT PRIMARY KEY,
+  prefix       TEXT NOT NULL,
+  next_number  INTEGER NOT NULL DEFAULT 1,
+  next_wave    INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS issues (
+  id            TEXT PRIMARY KEY,
+  project       TEXT NOT NULL,
+  number        INTEGER NOT NULL,
+  key           TEXT NOT NULL UNIQUE,
+  title         TEXT NOT NULL,
+  description   TEXT NOT NULL DEFAULT '',
+  status        TEXT NOT NULL DEFAULT 'backlog',
+  priority      INTEGER NOT NULL DEFAULT 0,
+  labels        TEXT NOT NULL DEFAULT '[]',
+  estimate      REAL,
+  parent_id     TEXT,
+  goal_id       TEXT,
+  milestone     TEXT,
+  wave_id       TEXT,
+  owner         TEXT,
+  delegate      TEXT,
+  specialist    TEXT,
+  acceptance    TEXT,
+  source        TEXT,
+  created_by    TEXT,
+  duplicate_of  TEXT,
+  snoozed_until INTEGER,
+  sort          REAL NOT NULL DEFAULT 0,
+  claimed_by    TEXT,
+  claimed_at    INTEGER,
+  subscribers   TEXT NOT NULL DEFAULT '[]',
+  run_sig       TEXT,
+  created_at    INTEGER NOT NULL,
+  updated_at    INTEGER NOT NULL,
+  started_at    INTEGER,
+  completed_at  INTEGER,
+  canceled_at   INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_issues_project ON issues(project, status);
+CREATE INDEX IF NOT EXISTS idx_issues_parent ON issues(parent_id);
+CREATE INDEX IF NOT EXISTS idx_issues_goal ON issues(goal_id);
+CREATE INDEX IF NOT EXISTS idx_issues_wave ON issues(wave_id);
+
+CREATE TABLE IF NOT EXISTS issue_relations (
+  a           TEXT NOT NULL,
+  b           TEXT NOT NULL,
+  kind        TEXT NOT NULL,
+  created_at  INTEGER NOT NULL,
+  PRIMARY KEY (a, b, kind)
+);
+
+CREATE INDEX IF NOT EXISTS idx_issue_relations_b ON issue_relations(b);
+
+CREATE TABLE IF NOT EXISTS issue_events (
+  id        TEXT PRIMARY KEY,
+  issue_id  TEXT NOT NULL,
+  ts        INTEGER NOT NULL,
+  actor     TEXT,
+  kind      TEXT NOT NULL,
+  body      TEXT,
+  data      TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_issue_events_issue ON issue_events(issue_id, ts);
+
+CREATE TABLE IF NOT EXISTS goals (
+  id            TEXT PRIMARY KEY,
+  project       TEXT NOT NULL,
+  name          TEXT NOT NULL,
+  summary       TEXT NOT NULL DEFAULT '',
+  description   TEXT NOT NULL DEFAULT '',
+  status        TEXT NOT NULL DEFAULT 'planned',
+  health        TEXT,
+  lead          TEXT,
+  target_date   TEXT,
+  milestones    TEXT NOT NULL DEFAULT '[]',
+  created_by    TEXT,
+  created_at    INTEGER NOT NULL,
+  updated_at    INTEGER NOT NULL,
+  completed_at  INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_goals_project ON goals(project);
+
+CREATE TABLE IF NOT EXISTS goal_updates (
+  id       TEXT PRIMARY KEY,
+  goal_id  TEXT NOT NULL,
+  ts       INTEGER NOT NULL,
+  actor    TEXT,
+  health   TEXT,
+  body     TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS waves (
+  id            TEXT PRIMARY KEY,
+  project       TEXT NOT NULL,
+  number        INTEGER NOT NULL,
+  name          TEXT,
+  starts_at     INTEGER NOT NULL,
+  ends_at       INTEGER NOT NULL,
+  closed_at     INTEGER,
+  summary       TEXT,
+  created_at    INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_waves_project ON waves(project, starts_at);
+
+CREATE TABLE IF NOT EXISTS pages (
+  id          TEXT PRIMARY KEY,
+  project     TEXT NOT NULL,
+  goal_id     TEXT,
+  title       TEXT NOT NULL,
+  body        TEXT NOT NULL DEFAULT '',
+  created_by  TEXT,
+  updated_by  TEXT,
+  created_at  INTEGER NOT NULL,
+  updated_at  INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS mail (
+  id          TEXT PRIMARY KEY,
+  project     TEXT,
+  sender      TEXT NOT NULL,
+  recipient   TEXT NOT NULL,
+  subject     TEXT NOT NULL DEFAULT '',
+  body        TEXT NOT NULL DEFAULT '',
+  issue_id    TEXT,
+  reply_to    TEXT,
+  created_at  INTEGER NOT NULL,
+  read_at     INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_mail_recipient ON mail(recipient, read_at);
+
+CREATE TABLE IF NOT EXISTS notifications (
+  id            TEXT PRIMARY KEY,
+  ts            INTEGER NOT NULL,
+  project       TEXT,
+  kind          TEXT NOT NULL,
+  title         TEXT NOT NULL,
+  body          TEXT,
+  issue_id      TEXT,
+  task_id       TEXT,
+  ref           TEXT,
+  actor         TEXT,
+  read_at       INTEGER,
+  snoozed_until INTEGER,
+  archived_at   INTEGER,
+  resolved_at   INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_notifications_open ON notifications(archived_at, ts);
+
+CREATE TABLE IF NOT EXISTS views (
+  id          TEXT PRIMARY KEY,
+  project     TEXT,
+  name        TEXT NOT NULL,
+  filters     TEXT NOT NULL DEFAULT '{}',
+  display     TEXT NOT NULL DEFAULT '{}',
+  starred     INTEGER NOT NULL DEFAULT 0,
+  subscribed  INTEGER NOT NULL DEFAULT 0,
+  created_by  TEXT,
+  created_at  INTEGER NOT NULL,
+  updated_at  INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS triage_rules (
+  id          TEXT PRIMARY KEY,
+  project     TEXT NOT NULL,
+  name        TEXT NOT NULL,
+  match       TEXT NOT NULL DEFAULT '{}',
+  action      TEXT NOT NULL DEFAULT '{}',
+  enabled     INTEGER NOT NULL DEFAULT 1,
+  sort        REAL NOT NULL DEFAULT 0,
+  created_at  INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS staffing_requests (
+  id           TEXT PRIMARY KEY,
+  project      TEXT NOT NULL,
+  role         TEXT NOT NULL,
+  need         TEXT,
+  candidates   TEXT,
+  asked_by     TEXT,
+  answer       TEXT,
+  remembered   INTEGER NOT NULL DEFAULT 0,
+  created_at   INTEGER NOT NULL,
+  answered_at  INTEGER
+);

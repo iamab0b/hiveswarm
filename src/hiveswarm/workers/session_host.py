@@ -8,6 +8,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -18,6 +19,7 @@ from typing import Any
 
 from .. import lead as _lead
 from . import adapters, claude_auth
+from . import harness as harnesses
 
 log = logging.getLogger("hiveswarm.sessions")
 
@@ -157,9 +159,11 @@ sys.exit(0)
 '''
 
 
-def hook_settings(script: str, port: int, tid: str, headless: bool = False) -> str:
+def hook_settings(script: str, port: int, tid: str, headless: bool = False, scoped: bool = False) -> str:
     """Claude Code --settings JSON wiring every hook to the worker. Headless (claude -p) lanes only get the two
-    hooks that carry standing orders; permissions and questions there follow Claude's own non-interactive rules."""
+    hooks that carry standing orders; permissions and questions there follow Claude's own non-interactive rules.
+    `scoped` (security testing) also sends every command and fetch through the hub before it runs, so one that
+    names a host outside the project's declared targets is refused whatever the permission mode."""
     cmd = f"python3 {shlex.quote(script)} {port} {tid}"
     def h(timeout: int = 60, status: str | None = None, matcher: str | None = None) -> dict[str, Any]:
         entry: dict[str, Any] = {"type": "command", "command": cmd, "timeout": timeout}
@@ -180,6 +184,8 @@ def hook_settings(script: str, port: int, tid: str, headless: bool = False) -> s
         "StopFailure": [h(20)],
         "SessionEnd": [h(20)],
     }
+    if scoped:
+        hooks["PreToolUse"].append(h(60, "Checking the target against the project's scope…", "Bash|WebFetch|WebSearch"))
     if headless:
         hooks = {k: v for k, v in hooks.items() if k in ("UserPromptSubmit", "PostToolUse")}
     return json.dumps({"hooks": hooks, "skipDangerousModePermissionPrompt": True})
@@ -209,8 +215,10 @@ class Live:
     last_screen: str = ""
     attention_hash: str = ""
     lead: bool = False
-    role: str | None = None   # "chat" for a chat agent's session
+    role: str | None = None   # "chat" for a chat agent's session, "shell" for a plain shell
     adapter: str = ""         # the CLI behind `agent` (an agent id such as deep-lead or chat-laptop runs claude_code)
+    hooks: bool = False       # it reports through hooks (Claude Code, an ACP agent's console), so its screen is not read
+    scoped: bool = False      # security testing: every command is checked against the project's declared targets
     turn: str = "starting"
     idle_reminded: bool = False
     reminded_at: float = 0.0
@@ -289,24 +297,34 @@ class SessionHost:
         mode = live.permission_mode
         env: dict[str, str] = {}
         adapter = acfg.get("adapter", agent)
-        if adapter == "claude_code":
+        fn = adapters.ADAPTERS.get(adapter)
+        spec = getattr(fn, "harness", None) or {}
+        extra = adapters.extra_flags(acfg)
+        if live.role == "shell":
+            return [os.environ.get("SHELL") or shutil.which("bash") or "sh", "-l"], {}
+        if spec.get("kind") == "acp":
+            argv, env = self.acp_argv(adapter, spec, acfg, live, prompt, resume_id)
+        elif adapter == "claude_code":
             env.update(claude_auth.auth_env(acfg))
             try:
                 claude_auth.seed_config(env["CLAUDE_CONFIG_DIR"], [live.wt])
             except Exception as e:
                 log.warning("could not pre-answer Claude's first-run dialogs in %s: %s", env["CLAUDE_CONFIG_DIR"], e)
-            pm = {"auto": "auto", "acceptEdits": "acceptEdits", "bypass": "bypassPermissions"}.get(mode, "auto")
-            argv = ["claude", "--permission-mode", pm, "--settings", hook_settings(self.script, self.hook_port, live.tid)]
+            pm = {"auto": "auto", "acceptEdits": "acceptEdits", "bypass": "bypassPermissions", "ask": "default"}.get(mode, "auto")
+            argv = ["claude", "--permission-mode", pm, "--settings", hook_settings(self.script, self.hook_port, live.tid, scoped=live.scoped)]
+            own = acfg.get("mcp_servers") if isinstance(acfg.get("mcp_servers"), dict) else None
             if live.role == "chat":
                 # The chat agent talks and steers; it never edits and never runs commands. Its tools are the
                 # hiveswarm MCP server in its chat role plus reading and the web.
-                argv += ["--mcp-config", self.mcp_config(live, role="chat"),
+                argv += ["--mcp-config", self.mcp_config(live, role="chat", extra=own),
                          "--allowedTools", "mcp__hiveswarm,Read,Grep,Glob,WebSearch,WebFetch",
                          "--disallowedTools", "Bash,Edit,Write,MultiEdit,NotebookEdit",
                          "--append-system-prompt", self._chat_system_prompt(live.tid)]
             elif live.lead:
-                argv += ["--mcp-config", self.lead_mcp_config(live)]
+                argv += ["--mcp-config", self.mcp_config(live, role="lead", extra=own)]
                 self.install_lead_skill(env["CLAUDE_CONFIG_DIR"])
+            else:
+                argv += ["--mcp-config", self.mcp_config(live, role="worker", extra=own), "--allowedTools", "mcp__hiveswarm"]
             from .. import rulesets
             if live.role != "chat":
                 adapters.install_skills(env["CLAUDE_CONFIG_DIR"], {"hiveswarm-craft": rulesets.CRAFT_SKILL_MD})
@@ -318,48 +336,111 @@ class SessionHost:
                 argv += ["--model", acfg["model"]]
             if acfg.get("effort"):
                 argv += ["--effort", str(acfg["effort"])]
+            argv += extra
             if prompt:
                 argv.append(prompt)
         elif adapter == "codex":
-            if mode == "bypass":
+            if live.role == "chat":  # it reads and steers; the sandbox keeps it from changing anything
+                argv = ["codex", "--sandbox", "read-only", "-a", "never"]
+            elif mode == "bypass":
                 argv = ["codex", "--sandbox", "danger-full-access", "-a", "never"]
+            elif mode == "ask":
+                argv = ["codex", "--sandbox", "workspace-write", "-a", "untrusted"]
             else:
                 argv = ["codex", "--sandbox", "workspace-write", "-a", "on-request"]
             if acfg.get("model"):
                 argv += ["--model", acfg["model"]]
             if acfg.get("effort"):
                 argv += ["-c", f'model_reasoning_effort="{acfg["effort"]}"']
+            argv += adapters.codex_endpoint_args(acfg)
+            role = "chat" if live.role == "chat" else "lead" if live.lead else "worker"
+            for name, srv in self.mcp_servers(live, role, acfg.get("mcp_servers")).items():
+                argv += ["-c", f"mcp_servers.{name}.command={json.dumps(srv['command'])}",
+                         "-c", f"mcp_servers.{name}.args={json.dumps(list(srv.get('args') or []))}"]
+                if srv.get("env"):
+                    pairs = ", ".join(f"{k} = {json.dumps(str(v))}" for k, v in srv["env"].items())
+                    argv += ["-c", f"mcp_servers.{name}.env={{ {pairs} }}"]
+            argv += extra
+            if live.role == "chat":
+                prompt = self._chat_system_prompt(live.tid) + "\n\nSay in one short line that you are ready, then wait for the user."
             argv.append(prompt)
         elif adapter == "cursor":
             binary = acfg.get("binary") or "cursor-agent"
             argv = [binary]
             if mode == "bypass" or acfg.get("force"):
                 argv.append("--force")
+            argv += extra
             argv.append(prompt)
         elif adapter == "antigravity":
             argv = ["agy", "--add-dir", live.wt]
             if mode == "bypass":
                 argv.append("--dangerously-skip-permissions")
+            argv += extra
             argv.append(prompt)
         elif adapter == "gemini":
-            argv = ["gemini"] + (["--yolo"] if mode == "bypass" else []) + ["-i", prompt]
+            argv = ["gemini"] + (["--yolo"] if mode == "bypass" else []) + extra + ["-i", prompt]
         else:
-            custom = getattr(adapters.ADAPTERS.get(adapter), "session_argv", None)
+            custom = getattr(fn, "session_argv", None)
             if custom is not None:
                 argv = list(custom(acfg, prompt, mode))
+                senv = getattr(fn, "session_env", None)
+                if senv is not None:
+                    env.update(senv(acfg))
             else:
                 binary = acfg.get("binary") or adapters.BINARIES.get(adapter, agent)
-                argv = [binary, prompt]
+                argv = [binary, *extra, prompt]
+        # the definition's endpoint and its own variables win over what the harness sets by itself
+        env.update(harnesses.extra_env(acfg))
         return argv, env
 
-    def mcp_config(self, live: Live, role: str = "lead") -> str:
+    def acp_argv(self, adapter: str, spec: dict[str, Any], acfg: dict[str, Any], live: Live, prompt: str,
+                 resume_id: str | None) -> tuple[list[str], dict[str, str]]:
+        """An Agent Client Protocol agent has no terminal of its own: `hiveswarm.workers.acp console` is one. It
+        speaks the protocol to the agent and reports to this host through the same hook events Claude Code sends,
+        so approvals, questions and turn ends work the same way."""
+        vals = harnesses.values(acfg, cwd=live.wt)
+        chat = live.role == "chat"
+        role = "chat" if chat else "lead" if live.lead else "worker"
+        conf = {
+            "command": harnesses.expand(spec["command"], vals) + adapters.extra_flags(acfg),
+            "cwd": live.wt, "root": live.wt, "label": adapter,
+            "env": {k: harnesses.PLACEHOLDER.sub(lambda m: vals.get(m.group(1), ""), v) for k, v in (spec.get("env") or {}).items()},
+            "model": acfg.get("model"), "effort": acfg.get("effort"),
+            "mode": {"bypass": "auto", "acceptEdits": "auto", "ask": "ask"}.get(live.permission_mode),
+            "auto_allow": live.permission_mode == "bypass",
+            "mcp_servers": [{"name": n, "command": s["command"], "args": list(s.get("args") or []),
+                             "env": [{"name": k, "value": str(v)} for k, v in (s.get("env") or {}).items()]}
+                            for n, s in self.mcp_servers(live, role, acfg.get("mcp_servers")).items()],
+            "system_prompt": self._chat_system_prompt(live.tid) if chat else "",
+            "prompt": prompt, "read_only": chat, "resume": resume_id,
+            "hook_url": f"http://127.0.0.1:{self.hook_port}/hook/{live.tid}",
+        }
+        path = launcher_path(live.tid).with_suffix(".acp.json")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(conf))
+        os.chmod(path, 0o600)
+        return [sys.executable, "-m", "hiveswarm.workers.acp", "console", str(path)], {}
+
+    def mcp_servers(self, live: Live, role: str = "lead", extra: Any = None) -> dict[str, dict[str, Any]]:
+        """The MCP servers a session gets: Hiveswarm's own in the session's role (a lead dispatches, a chat agent
+        looks and steers, a worker reads and writes the tracker), then the ones its agent definition names."""
         url = self.cfg.get("daemon_url") or os.environ.get("HIVESWARM_URL") or "http://127.0.0.1:7778"
         token = self.cfg.get("token") or os.environ.get("HIVESWARM_TOKEN") or ""
         binary = shutil.which("hiveswarm-mcp") or "hiveswarm-mcp"
         env = {"HIVESWARM_URL": url, "HIVESWARM_TOKEN": token, "HIVESWARM_ORIGIN": f"{role} {live.tid[:8]}"}
         if role == "chat":
             env.update({"HIVESWARM_ROLE": "chat", "HIVESWARM_CHAT_SESSION": live.tid, "HIVESWARM_ORIGIN": "chat"})
-        return json.dumps({"mcpServers": {"hiveswarm": {"type": "stdio", "command": binary, "args": [], "env": env}}})
+        elif role == "worker":
+            env.update({"HIVESWARM_ROLE": "worker", "HIVESWARM_TASK": live.tid, "HIVESWARM_PROJECT": live.project})
+        out: dict[str, dict[str, Any]] = {"hiveswarm": {"command": binary, "args": [], "env": env}}
+        for name, s in (extra.items() if isinstance(extra, dict) else []):
+            if name != "hiveswarm" and isinstance(s, dict) and s.get("command"):
+                out[str(name)] = {"command": str(s["command"]), "args": [str(a) for a in s.get("args") or []],
+                                  "env": {str(k): str(v) for k, v in (s.get("env") or {}).items()}}
+        return out
+
+    def mcp_config(self, live: Live, role: str = "lead", extra: Any = None) -> str:
+        return json.dumps({"mcpServers": {n: {"type": "stdio", **s} for n, s in self.mcp_servers(live, role, extra).items()}})
 
     def lead_mcp_config(self, live: Live) -> str:
         return self.mcp_config(live, role="lead")
@@ -394,17 +475,24 @@ class SessionHost:
             # commands at a time.
             old.kill.set()
             old.done.wait(timeout=20)
+        adapter = acfg.get("adapter", agent)
+        acp = (getattr(adapters.ADAPTERS.get(adapter), "harness", None) or {}).get("kind") == "acp"
+        # a definition's permission mode is the default for its sessions; one asked for with the session wins
+        mode = sess.get("permission_mode") or "auto"
+        if mode == "auto" and acfg.get("permission_mode") in ("acceptEdits", "bypass", "ask"):
+            mode = acfg["permission_mode"]
         live = Live(tid=task["id"], agent=agent, wt=str(wt), mirror=str(mirror), project=task["project"],
                     attempt_id=attempt_id, name=sess.get("name") or f"hm-{task['id'][:8]}",
-                    permission_mode=sess.get("permission_mode") or "auto", ship=ship, lead=bool(sess.get("lead")),
-                    role=sess.get("role") or None, adapter=acfg.get("adapter", agent))
+                    permission_mode=mode, ship=ship, lead=bool(sess.get("lead")),
+                    role=sess.get("role") or None, adapter=adapter, hooks=adapter == "claude_code" or acp,
+                    scoped=bool((task.get("specialist") or {}).get("scoped")))
         resume_id = None
-        if sess.get("resume") and sess.get("claude_session_id") and acfg.get("adapter", agent) == "claude_code":
+        if sess.get("resume") and sess.get("claude_session_id") and (adapter == "claude_code" or acp):
             resume_id = str(sess["claude_session_id"])
         # a chat agent opens at its own prompt and waits for the human; everything else starts on its task
-        prompt = "" if live.role == "chat" else self._session_prompt(task, sess, resumed=bool(resume_id))
+        prompt = "" if live.role in ("chat", "shell") else self._session_prompt(task, sess, resumed=bool(resume_id))
         argv, env = self.launch_argv(agent, acfg, live, prompt, resume_id)
-        if adapters.SANDBOX:
+        if adapters.SANDBOX and live.role != "shell":  # a shell is the user's own terminal, not an agent
             argv = [*adapters.SANDBOX, *argv]
         cmd = shlex.join(argv)
         if len(cmd.encode()) > LAUNCH_INLINE_MAX:
@@ -425,11 +513,13 @@ class SessionHost:
             self.live[live.tid] = live
         live.last_activity = time.monotonic()
         ship.emit("status", f"launched {agent} in tmux window {live.win} ({live.name}) in {str(wt).replace(str(Path.home()), '~', 1)}")
-        if acfg.get("adapter", agent) != "claude_code":
+        if live.role == "shell":
+            self.post_event(live.tid, kind="started", tmux=live.win, summary=f"shell opened in {str(wt).replace(str(Path.home()), '~', 1)}")
+        elif not live.hooks:
             self.post_event(live.tid, kind="started", tmux=live.win, summary=f"started {agent} in tmux {live.win}")
             live.idle_reported = False
         else:
-            self.post_event(live.tid, kind="meta", tmux=live.win, summary=f"launching claude ({live.permission_mode})")
+            self.post_event(live.tid, kind="meta", tmux=live.win, summary=f"launching {adapter if acp else 'claude'} ({live.permission_mode})")
         return self._watch(live, cancel)
 
     def adopt(self, task: dict[str, Any], sess: dict[str, Any], wt: str, mirror: str, ship: Any,
@@ -438,7 +528,8 @@ class SessionHost:
                     project=task["project"], attempt_id=None, win=sess.get("tmux") or "",
                     name=sess.get("name") or f"hm-{task['id'][:8]}", permission_mode=sess.get("permission_mode") or "auto",
                     transcript_path=sess.get("transcript_path"), ship=ship, lead=bool(sess.get("lead")),
-                    role=sess.get("role") or None, adapter="claude_code" if sess.get("claude_session_id") else "")
+                    role=sess.get("role") or None, adapter="claude_code" if sess.get("claude_session_id") else "",
+                    hooks=bool(sess.get("claude_session_id")))
         with self.lock:
             self.live[live.tid] = live
         live.last_activity = time.monotonic()
@@ -476,6 +567,7 @@ class SessionHost:
             self._resolve_pending(live, None)
             self._ran.win = live.win
             launcher_path(live.tid).unlink(missing_ok=True)
+            launcher_path(live.tid).with_suffix(".acp.json").unlink(missing_ok=True)
             if outcome == "cancelled" and live.win:
                 kill_window(live.win)  # before the next run of this session may start
             live.done.set()
@@ -528,7 +620,8 @@ class SessionHost:
                                      plan=plan, briefs=briefs, learned=self._learned(task["project"], task["spec"]))
         from .. import directives as _directives
         block = _directives.prompt_block(self.directives_for(task["id"]))
-        parts = ([block] if block else []) + [task["spec"].strip()]
+        card = str(task.get("specialist_card") or "").strip()
+        parts = ([card] if card else []) + ([block] if block else []) + [task["spec"].strip()]
         if task.get("acceptance"):
             parts.append(f"\nWhen you are done, this must exit 0: `{task['acceptance']}`. Run it yourself first.")
         parts.append("\nYou are working in a dedicated git worktree that Hiveswarm manages. Do not commit or push; "
@@ -661,9 +754,10 @@ class SessionHost:
         live.last_activity = time.monotonic()
         if name == "SessionStart":
             live.transcript_path = ev.get("transcript_path") or live.transcript_path
+            what = "claude" if live.adapter in ("", "claude_code") else live.adapter
             self.post_event(tid, kind="started", tmux=live.win, claude_session_id=ev.get("session_id"),
                             transcript_path=live.transcript_path,
-                            summary=f"claude session {str(ev.get('session_id') or '')[:8]} started ({live.permission_mode})")
+                            summary=f"{what} session {str(ev.get('session_id') or '')[:8]} started ({live.permission_mode})")
             if live.transcript_path:
                 threading.Thread(target=self._tail_transcript, args=(live,), daemon=True, name=f"tail-{tid[:8]}").start()
             return None
@@ -696,6 +790,9 @@ class SessionHost:
             if out.get("decision") == "allow":
                 return {"hookSpecificOutput": {"hookEventName": "PermissionRequest",
                                                "decision": {"behavior": "allow"}}}
+            if out.get("decision") == "deny":
+                return {"hookSpecificOutput": {"hookEventName": "PermissionRequest",
+                                               "decision": {"behavior": "deny", "message": out.get("message") or "Refused by Hiveswarm."}}}
             answer = self._wait_pending(live, {"kind": "permission", "tool": tool})
             if answer is None:
                 return None
@@ -704,6 +801,14 @@ class SessionHost:
             msg = answer.get("text") or "The user declined this action in Hiveswarm. Choose another approach or ask them."
             return {"hookSpecificOutput": {"hookEventName": "PermissionRequest",
                                            "decision": {"behavior": "deny", "message": msg}}}
+        if name == "PreToolUse" and ev.get("tool_name") != "AskUserQuestion":
+            if not live.scoped:
+                return None
+            out = self.post_event(tid, kind="scope", tool=ev.get("tool_name") or "tool", tool_input=ev.get("tool_input"))
+            if out.get("decision") == "deny":
+                return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                               "permissionDecisionReason": out.get("message") or "Outside the project's declared targets."}}
+            return None
         if name == "PreToolUse" and ev.get("tool_name") == "AskUserQuestion":
             question, options = self._parse_ask(ev.get("tool_input"))
             self.post_event(tid, kind="question", question=question, options=options, can_decide=True)
@@ -896,9 +1001,10 @@ class SessionHost:
             live.kill.set()
             return "killing"
         if kind == "screen":
-            n = int(p.get("lines") or 50)
+            n = max(1, min(int(p.get("lines") or 50), 5000))
             lines = capture(live.win, n).rstrip("\n").splitlines()
-            return "\n".join(lines[-n:])[-12000:]
+            # a screenful is short; a search of the history (find in terminal) asks for thousands of lines
+            return "\n".join(lines[-n:])[-(12000 if n <= 200 else 400000):]
         return f"unknown command {kind}"
 
     # ── screen monitor (agents without hooks) ─────────────────────────
@@ -912,7 +1018,9 @@ class SessionHost:
                 if not live.win:
                     continue
                 try:
-                    if live.adapter == "claude_code" or live.agent == "claude_code":  # Claude Code reports through its hooks
+                    if live.hooks or live.adapter == "claude_code" or live.agent == "claude_code":  # these report through hooks
+                        continue
+                    if live.role == "shell":  # nobody is asked anything about a shell
                         continue
                     self._monitor_one(live)
                     if live.idle_reported:

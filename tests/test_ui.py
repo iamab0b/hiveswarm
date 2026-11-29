@@ -52,12 +52,13 @@ def wait_chat_terminal(page, workspace: str = "_home", not_id: str | None = None
 
 
 @pytest.mark.e2e
-def test_two_tabs_and_old_addresses(stack, page):
+def test_three_tabs_and_old_addresses(stack, page):
     page.goto(page.base + "/control", wait_until="load")
     page.locator("[data-control]").wait_for(timeout=15000)
-    assert [t.inner_text() for t in page.locator("header nav a").all()] == ["Terminals", "Control"]
-    for section in ("projects", "subscriptions", "profiles", "agents", "activity"):
+    assert [t.get_attribute("data-tab") for t in page.locator("header nav a").all()] == ["terminals", "work", "control"]
+    for section in ("projects", "connections", "profiles", "catalog", "agents", "activity"):
         assert page.locator(f"section#{section}").count() == 1, section
+    assert page.locator("section#connections #subscriptions [data-subscriptions]").count() == 1, "an old link to #subscriptions still lands"
     assert page.locator("[data-project-row=demo]").count() == 1
     assert page.locator("[data-subscription=claude_code]").count() == 1 and page.locator("[data-subscription=codex]").count() == 1
     for old in ("/agents", "/stats", "/hive", "/inbox", "/tasks"):

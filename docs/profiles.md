@@ -2,7 +2,9 @@
 
 A **profile** names the models a project's swarm runs on: which one **leads** and which ones **code** the tasks, each with a number of lanes. You make profiles on the Control tab or in the hub's `config.toml`; a project gets one when it is created, and from the project's first task on it stays: only the lane counts of its coders can change, per project. Below the profiles, the **agent tables** (`[agents.*]` in a worker's `worker.toml`) are what actually runs; a profile writes the tables it needs by itself.
 
-The [chat agent](chat.md) is not part of a profile. It exists before any project does, so its model is one setting for the whole app (`[chat]` in `config.toml`, next to the profiles on the Control tab). A `chat` table left in a profile by 0.3 is read without complaint and ignored.
+The [chat agent](chat.md) is not part of a profile. It exists before any project does, so its harness and model are one setting for the whole app (`[chat]` in `config.toml`, next to the profiles on the Control tab). A `chat` table left in a profile by 0.3 is read without complaint and ignored.
+
+The lead, each coder and the chat agent are written the same way: an **agent definition**, which is a harness with a model and an effort and, when you need them, an API endpoint, a context length, a permission mode, a timeout, flags, environment variables and extra MCP servers. [connections.md](connections.md) describes harnesses, endpoints and those fields; this page is about profiles.
 
 ## A profile
 
@@ -28,11 +30,11 @@ effort = "high"
 count = 1
 ```
 
-- **lead**: any CLI adapter that runs interactive sessions (Claude Code, Codex, Cursor, Gemini, Antigravity, OpenCode); a hub lane cannot lead. The project's lead (`hm lead`, the chat agent's `hm_start_project`) runs on it, in a lane of its own.
-- **coders**: one table per thing that runs (adapter, model, effort), keyed by it: `claude-opus-medium`, `codex-gpt-5-5-high`. `count` is the lanes. They take the project's headless tasks and the agents the lead starts in their own terminal (`hm_new_session`: the coder behind the CLI the lead named, else the one with the most free lanes). Two entries that run the same thing merge into one with the counts added. A hub lane (`prime_agent`, `local_direct`) can be a coder with `count = 1`.
+- **lead**: any harness that runs sessions in a terminal (Claude Code, Codex, Cursor, Gemini, Antigravity, OpenCode, an ACP agent, or a declared command line with an `interactive` template); a hub lane cannot lead. A lead needs the `hiveswarm` MCP server, so in practice it is Claude Code, Codex or an ACP agent. The project's lead (`hm lead`, the chat agent's `hm_start_project`) runs on it, in a lane of its own.
+- **coders**: one table per thing that runs (harness, model, effort, endpoint), keyed by it: `claude-opus-medium`, `codex-gpt-5-5-high`, `codex-qwen-qwen3-coder-openrouter`. `count` is the lanes. They take the project's headless tasks and the agents the lead starts in their own terminal (`hm_new_session`: the coder behind the CLI the lead named, else the one with the most free lanes). Two entries that run the same thing merge into one with the counts added. A hub lane (`prime_agent`, `local_direct`) can be a coder with `count = 1`.
 - `model` is passed to the CLI as `--model`; `effort` goes to Claude Code as `--effort` (`low` … `max`) and to Codex as `model_reasoning_effort` (`minimal` … `xhigh`); the other CLIs have no effort setting and a profile cannot give them one.
 
-The Control tab shows each profile as a card: the lead's row, then a row per coder with its lanes and live state; *new profile* and *edit* open an editor with the same model pickers the agent tables use. `hm profiles` lists them; `hm profiles --project <name>` shows what a project runs on. `GET /profiles`, `POST /profiles` (create or replace) and `DELETE /profiles/<name>` are the API; a profile that a started project runs on refuses every change but its note (save a different setup under a new name), and one that any project references cannot be deleted.
+The Control tab shows each profile as a card: the lead's row, then a row per coder with its lanes and live state; *new profile* and *edit* open an editor with the same model pickers the agent tables use; *more* on a role's row opens the rest of its definition, and a role that names an endpoint picks its model from that endpoint's list. `hm profiles` lists them; `hm profiles --project <name>` shows what a project runs on. `GET /profiles`, `POST /profiles` (create or replace) and `DELETE /profiles/<name>` are the API; a profile that a started project runs on refuses every change but its note (save a different setup under a new name), and one that any project references cannot be deleted.
 
 ## The default profile
 
@@ -59,8 +61,9 @@ A project gets its profile in one of three places: the chat agent names it (or t
 
 The machine running the app keeps its `worker.toml` in step with the profiles: when the app starts, on every change from the app and every fifteen seconds, the app asks the daemon for the tables the profiled projects need (`GET /profiles/wanted`) and writes them (`POST /api/local/materialize`, `materialize` in `ui_server.py`):
 
-- a missing table is written with the role's `adapter`, `model`, `effort` and `concurrency`, plus the adapter settings of the machine's own table for that adapter (`config_dir`, `dangerously_skip_permissions`, `sandbox`, `timeout` …: the table named after the adapter, else the first one on it) and `profile = "<name>"`;
-- a table a profile wrote earlier is updated when the profile or a count changed, and removed once no project needs it;
+- a missing table is written with the role's definition (`adapter`, `model`, `effort`, and whichever of `endpoint`, `context`, `permission_mode`, `timeout`, `flags`, `env`, `mcp_servers` it sets, the endpoint resolved to `base_url`, `api_format` and `key_env`) and `concurrency`, plus the adapter settings of the machine's own table for that adapter (`config_dir`, `dangerously_skip_permissions`, `sandbox`, `timeout` …: the table named after the adapter, else the first one on it) and `profile = "<name>"`;
+- a table a profile wrote earlier is updated when the profile or a count changed, and removed once no project needs it (a `defined` list in the table records which keys the profile owns, so a key you added by hand stays);
+- the `[harnesses.*]` tables the profiles and the chat agent use are copied from the hub, marked `managed = true`;
 - a hand-written table with a wanted name is left alone and reported.
 
 The worker then applies the file as it does for any edit: new tables start lanes and register within about ten seconds (the project's settings say *lanes start within a minute* until they do), changed counts grow or shrink the lanes, removed tables retire. The lead's table has one lane per project on the profile, so each project's lead has its own.

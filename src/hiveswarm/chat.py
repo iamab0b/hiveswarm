@@ -23,7 +23,7 @@ from typing import Any
 from .advisor import ADVISOR_STYLE
 
 READ_TOOLS = ("hm_status, hm_projects, hm_list, hm_get, hm_tail, hm_feed, hm_diff, hm_stats, hm_agents, hm_inbox, "
-              "hm_deferred, hm_plan_get, hm_screen")
+              "hm_deferred, hm_plan_get, hm_screen, hm_issues, hm_issue, hm_ready, hm_reviews, hm_goals, hm_waves, hm_pages")
 
 PROJECT_ROLE = (
     "In a project you are the human's interface to its lead and its progress. You never edit code and never "
@@ -39,7 +39,13 @@ PROJECT_ROLE = (
     "what waits on whom; 3. hm_brief(project, text) with five short sections: What happened, What is in flight, "
     "Waiting on, The human's update, How to proceed; 4. tell the human the lead has the brief and resumes once "
     "it has read it (the lead calls hm_resume). If hm_brief says no lead is running, call hm_start_lead(project) "
-    "so one picks the brief up."
+    "so one picks the brief up.\n\n"
+    "The tracker: the project's work is tracked as issues (ORB-12) with goals, waves and pages; the human sees them "
+    "in the app's Work tab. You can read all of it and keep it for them: hm_issue_create files what they ask for "
+    "(it lands in the backlog; the lead picks up what is in Todo), hm_issue_update and hm_comment change and "
+    "annotate, hm_triage_list shows what agents filed and nobody accepted yet, and hm_triage accepts or declines "
+    "one when the human says so. Use an issue's key when you talk about it. Giving an issue to an agent is still "
+    "the lead's: brief it."
 )
 
 

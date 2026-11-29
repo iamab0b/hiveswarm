@@ -9,7 +9,7 @@ import { Button } from "./ui/button";
 import { Dialog, DialogBody, DialogContent, DialogFooter, DialogHeader } from "./ui/dialog";
 import { Input, Label, Select, Switch, Textarea } from "./ui/fields";
 import { act } from "./actions";
-import { KEY_HELP } from "@/lib/keys";
+import { KEY_HELP, WORK_KEYS } from "@/lib/keys";
 
 const PERMS = [
   { value: "auto", label: "auto", hint: "low-risk approved, risky asks you" },
@@ -163,9 +163,13 @@ export function HelpDialog({ open, onOpenChange }: { open: boolean; onOpenChange
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-xl" data-help>
-        <DialogHeader title="Keys" description="A workspace is switched with a key or from the Control tab's project list. Every other key goes to the terminal that has the focus." />
-        <DialogBody className="grid gap-1.5">
+        <DialogHeader title="Keys" description="The app's own keys are all Ctrl+Shift+something, so every other key goes to the terminal that has the focus. On the Work tab plain letters act while you are not typing into a field." />
+        <DialogBody className="grid max-h-[72vh] gap-1.5 overflow-y-auto">
           {KEY_HELP.map(([k, v]) => (
+            <div key={k} className="grid grid-cols-[190px_1fr] items-center gap-3 text-[12px]"><span><kbd className="key">{k}</kbd></span><span className="text-muted">{v}</span></div>
+          ))}
+          <div className="mb-0.5 mt-3 text-[12px] font-medium text-fg">On the Work tab</div>
+          {WORK_KEYS.map(([k, v]) => (
             <div key={k} className="grid grid-cols-[190px_1fr] items-center gap-3 text-[12px]"><span><kbd className="key">{k}</kbd></span><span className="text-muted">{v}</span></div>
           ))}
         </DialogBody>

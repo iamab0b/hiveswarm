@@ -29,8 +29,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from . import db
-from .config import Config
+from . import db, endpoints
+from .config import Config, load_current
 
 NAME_RE = re.compile(r"[A-Za-z0-9_-]{1,24}")
 MAX_COUNT = 32
@@ -46,14 +46,17 @@ def _slug(s: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-")
 
 
-def coder_key(adapter: str, model: str | None, effort: str | None) -> str:
-    """The table key of a coder inside its profile, from what it runs: `claude-opus-medium`, `codex-gpt-5-5-high`."""
+def coder_key(adapter: str, model: str | None, effort: str | None, endpoint: str | None = None) -> str:
+    """The table key of a coder inside its profile, from what it runs: `claude-opus-medium`, `codex-gpt-5-5-high`,
+    `opencode-qwen3-coder-openrouter` when it goes through an endpoint."""
     parts = [SHORT.get(adapter, adapter).replace("_", "-")]
     if model:
         parts.append(_slug(model))
     if effort:
         parts.append(_slug(effort))
-    return "-".join(p for p in parts if p)
+    if endpoint:
+        parts.append(_slug(endpoint))
+    return "-".join(p for p in parts if p)[:48].strip("-")
 
 
 def lead_id(profile: str) -> str:
@@ -64,42 +67,145 @@ def coder_id(profile: str, key: str) -> str:
     return f"{profile}-{key}"
 
 
-def _role(raw: Any, what: str, adapters: dict[str, Any], efforts: dict[str, list[str]], effort_flags: dict[str, str],
-          fixed_adapter: str | None = None) -> dict[str, Any]:
+# What an agent definition may carry besides adapter, model and effort. One definition describes the chat agent, a
+# profile's lead and each of its coders; all of it ends up in the agent's `[agents.*]` table on the worker.
+EXTRAS = ("endpoint", "context", "permission_mode", "timeout", "flags", "env", "mcp_servers")
+PERMISSION_MODES = ("auto", "acceptEdits", "bypass", "ask")
+CHAT_BUILTIN = ("claude_code", "codex")  # built-in harnesses that can be the chat agent; any ACP harness can too
+
+
+def known_harnesses(cfg: Config | None) -> dict[str, dict[str, Any]]:
+    """Every harness a role may name: the built-in adapters and plugins of this installation, plus the ones declared
+    under `[harnesses.*]`. Each entry says its kind, whether it takes an effort and which values, and its models."""
+    from .workers import adapters, harness
+    adapters.load_plugins()
+    out: dict[str, dict[str, Any]] = {}
+    for name, fn in adapters.ADAPTERS.items():
+        if getattr(fn, "harness", None) is not None:
+            continue
+        out[name] = {"kind": "builtin" if name in adapters.BUILTIN else "plugin", "binary": adapters.BINARIES.get(name, name),
+                     "efforts": list(adapters.EFFORTS.get(name) or []), "effort": name in adapters.EFFORT_FLAGS,
+                     "models": list(adapters.MODELS.get(name) or []),
+                     "sessions": name in adapters.BUILTIN or getattr(fn, "session_argv", None) is not None,
+                     "chat": name in CHAT_BUILTIN}
+    for name, spec in harness.listing((cfg.raw.get("harnesses") if cfg else None) or {}).items():
+        if spec.get("error"):
+            out[name] = {"kind": spec.get("kind", "cli"), "error": spec["error"], "declared": True, "effort": False, "efforts": [],
+                         "models": [], "sessions": False, "chat": False}
+            continue
+        acp = spec["kind"] == "acp"
+        uses_effort = acp or bool(spec.get("efforts")) or any("{effort}" in str(x) for x in (spec.get("headless") or []) + (spec.get("interactive") or []))
+        out[name] = {"kind": spec["kind"], "binary": spec.get("binary"), "efforts": list(spec.get("efforts") or []),
+                     "effort": uses_effort, "models": list(spec.get("models") or []), "declared": True,
+                     "sessions": acp or bool(spec.get("interactive")), "headless": acp or bool(spec.get("headless")),
+                     "chat": acp, "spec": spec}
+    return out
+
+
+def _role(raw: Any, what: str, cfg: Config | None = None, chat: bool = False) -> dict[str, Any]:
+    """Validate one agent definition and return its canonical form: adapter, model, effort, then only the extras
+    that are set."""
     if not isinstance(raw, dict):
         raise ProfileError(f"{what}: expected a table with adapter, model and effort")
-    adapter = str(raw.get("adapter") or fixed_adapter or "claude_code")
-    if fixed_adapter and adapter != fixed_adapter:
-        raise ProfileError(f"{what}: only {fixed_adapter} can take this role")
-    if adapter not in adapters and adapter not in HUB_ADAPTERS:
-        raise ProfileError(f"{what}: unknown adapter {adapter}")
+    known = known_harnesses(cfg)
+    adapter = str(raw.get("adapter") or raw.get("harness") or "claude_code")
+    if adapter not in known and adapter not in HUB_ADAPTERS:
+        raise ProfileError(f"{what}: unknown harness {adapter}")
+    info = known.get(adapter) or {"effort": False, "efforts": [], "chat": False}
+    if info.get("error"):
+        raise ProfileError(f"{what}: the {adapter} harness is not valid: {info['error']}")
+    if chat and not info.get("chat"):
+        raise ProfileError(f"{what}: {adapter} cannot be the chat agent; use Claude Code, Codex or an ACP harness")
     model = (str(raw.get("model") or "").strip() or None)
     effort = (str(raw.get("effort") or "").strip() or None)
     if effort:
-        if adapter not in effort_flags:
+        if not info.get("effort"):
             raise ProfileError(f"{what}: {adapter} has no effort setting")
-        if effort not in (efforts.get(adapter) or []):
-            raise ProfileError(f"{what}: effort for {adapter} is one of {', '.join(efforts.get(adapter) or [])}")
-    return {"adapter": adapter, "model": model, "effort": effort}
+        if info.get("efforts") and effort not in info["efforts"]:
+            raise ProfileError(f"{what}: effort for {adapter} is one of {', '.join(info['efforts'])}")
+    out: dict[str, Any] = {"adapter": adapter, "model": model, "effort": effort}
+    endpoint = str(raw.get("endpoint") or "").strip()
+    if endpoint:
+        if adapter in HUB_ADAPTERS:
+            raise ProfileError(f"{what}: a hub lane has its own endpoint in the hub's config")
+        if cfg is not None and endpoint not in (cfg.raw.get("endpoints") or {}):
+            raise ProfileError(f"{what}: no endpoint named {endpoint}")
+        out["endpoint"] = endpoint
+    for key, low, high in (("context", 1000, 100_000_000), ("timeout", 30, 172_800)):
+        v = raw.get(key)
+        if v in (None, "", 0):
+            continue
+        try:
+            n = int(v)
+        except (TypeError, ValueError) as e:
+            raise ProfileError(f"{what}: {key} is a number") from e
+        if not low <= n <= high:
+            raise ProfileError(f"{what}: {key} is between {low} and {high}")
+        out[key] = n
+    mode = str(raw.get("permission_mode") or "").strip()
+    if mode:
+        if mode not in PERMISSION_MODES:
+            raise ProfileError(f"{what}: permission_mode is one of {', '.join(PERMISSION_MODES)}")
+        out["permission_mode"] = mode
+    flags = raw.get("flags")
+    if flags:
+        if isinstance(flags, str):
+            import shlex
+            flags = shlex.split(flags)
+        if not isinstance(flags, list) or len(flags) > 24:
+            raise ProfileError(f"{what}: flags is a list of up to 24 command-line arguments")
+        out["flags"] = [str(f) for f in flags]
+    env = raw.get("env")
+    if env:
+        if not isinstance(env, dict) or len(env) > 24 or not all(endpoints.ENV_RE.fullmatch(str(k)) for k in env):
+            raise ProfileError(f"{what}: env is a table of up to 24 environment variables")
+        out["env"] = {str(k): str(v) for k, v in env.items()}
+    servers = raw.get("mcp_servers")
+    if servers:
+        if not isinstance(servers, dict) or len(servers) > 8:
+            raise ProfileError(f"{what}: mcp_servers is a table of up to 8 servers, each with a command")
+        clean: dict[str, Any] = {}
+        for sname, s in servers.items():
+            if not NAME_RE.fullmatch(str(sname)) or not isinstance(s, dict) or not str(s.get("command") or "").strip():
+                raise ProfileError(f"{what}: mcp server {sname}: a name of letters, digits, - and _, and a command")
+            one: dict[str, Any] = {"command": str(s["command"]).strip()}
+            args = s.get("args")
+            if args:
+                if not isinstance(args, list):
+                    raise ProfileError(f"{what}: mcp server {sname}: args is a list")
+                one["args"] = [str(a) for a in args]
+            senv = s.get("env")
+            if senv:
+                if not isinstance(senv, dict) or not all(endpoints.ENV_RE.fullmatch(str(k)) for k in senv):
+                    raise ProfileError(f"{what}: mcp server {sname}: env is a table of environment variables")
+                one["env"] = {str(k): str(v) for k, v in senv.items()}
+            clean[str(sname)] = one
+        out["mcp_servers"] = clean
+    return out
 
 
-def normalize(name: str, body: dict[str, Any]) -> dict[str, Any]:
+def normalize(name: str, body: dict[str, Any], cfg: Config | None = None) -> dict[str, Any]:
     """Validate a profile as the API or config.toml gives it and return the canonical form that is stored:
     coders keyed by what they run (two entries that run the same thing merge, counts added)."""
-    from .workers import adapters
-    adapters.load_plugins()
+    if cfg is None:
+        try:
+            cfg = load_current()
+        except Exception:
+            cfg = None
     if not NAME_RE.fullmatch(name or ""):
         raise ProfileError("name: letters, digits, - and _ only, up to 24 characters")
     if not isinstance(body, dict):
         raise ProfileError("expected a table")
-    lead = _role(body.get("lead") or {}, "lead", adapters.ADAPTERS, adapters.EFFORTS, adapters.EFFORT_FLAGS)
+    lead = _role(body.get("lead") or {}, "lead", cfg)
     if lead["adapter"] in HUB_ADAPTERS:
         raise ProfileError("lead: a hub lane cannot run the goal session; pick a CLI agent")
+    if not (known_harnesses(cfg).get(lead["adapter"]) or {}).get("sessions"):
+        raise ProfileError(f"lead: {lead['adapter']} cannot run in a terminal, so it cannot lead")
     raw_coders = body.get("coders") or {}
     items: list[Any] = list(raw_coders.values()) if isinstance(raw_coders, dict) else list(raw_coders) if isinstance(raw_coders, list) else []
     coders: dict[str, dict[str, Any]] = {}
     for i, c in enumerate(items):
-        role = _role(c, f"coders[{i}]", adapters.ADAPTERS, adapters.EFFORTS, adapters.EFFORT_FLAGS)
+        role = _role(c, f"coders[{i}]", cfg)
         try:
             count = int((c or {}).get("count", 1))
         except (TypeError, ValueError) as e:
@@ -108,7 +214,7 @@ def normalize(name: str, body: dict[str, Any]) -> dict[str, Any]:
             count = 1
         if not 1 <= count <= MAX_COUNT:
             raise ProfileError(f"coders[{i}]: count is between 1 and {MAX_COUNT}")
-        key = coder_key(role["adapter"], role["model"], role["effort"])
+        key = coder_key(role["adapter"], role["model"], role["effort"], role.get("endpoint"))
         if key in coders:
             coders[key]["count"] = min(MAX_COUNT, coders[key]["count"] + count) if role["adapter"] not in HUB_ADAPTERS else 1
         else:
@@ -134,7 +240,7 @@ def listing(cfg: Config) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
     for name, raw in (cfg.raw.get("profiles") or {}).items():
         try:
-            out[name] = normalize(name, raw if isinstance(raw, dict) else {})
+            out[name] = normalize(name, raw if isinstance(raw, dict) else {}, cfg)
         except ProfileError as e:
             out[name] = {"lead": {}, "coders": {}, "error": str(e)}
     return out
@@ -186,11 +292,31 @@ def for_project(cfg: Config, project: str) -> dict[str, Any] | None:
                 count = max(0, min(MAX_COUNT, int(overrides[aid])))
             except (TypeError, ValueError):
                 pass
-        coders.append({"key": key, "agent_id": aid, "adapter": c["adapter"], "model": c["model"], "effort": c["effort"],
+        coders.append({**{k: c[k] for k in EXTRAS if k in c},
+                       "key": key, "agent_id": aid, "adapter": c["adapter"], "model": c["model"], "effort": c["effort"],
                        "count": count, "default_count": c["count"], "hub": hub})
     return {"name": name, "note": prof.get("note") or "",
             "lead": {"agent_id": lead_id(name), **prof["lead"]},
             "coders": coders}
+
+
+def definition(cfg: Config, project: str, agent_id: str) -> dict[str, Any] | None:
+    """The agent definition behind one of a profiled project's agents (its lead or a coder), or None."""
+    r = for_project(cfg, project)
+    if not r or r.get("error"):
+        return None
+    if r.get("lead") and r["lead"]["agent_id"] == agent_id:
+        return dict(r["lead"])
+    return next((dict(c) for c in r["coders"] if c["agent_id"] == agent_id), None)
+
+
+def session_mode(cfg: Config, project: str, agent_id: str, asked: str) -> str:
+    """The permission mode of a session: the one asked for, else (when nothing but the default was asked) the one
+    its agent's definition names."""
+    if asked != "auto":
+        return asked
+    mode = (definition(cfg, project, agent_id) or {}).get("permission_mode")
+    return str(mode) if mode else asked
 
 
 def roster_for(cfg: Config, project: str) -> list[str]:
@@ -226,8 +352,7 @@ def wanted(cfg: Config) -> dict[str, dict[str, Any]]:
         lead = r["lead"]
         t = tables.get(lead["agent_id"])
         if t is None:
-            tables[lead["agent_id"]] = {"adapter": lead["adapter"], "model": lead["model"], "effort": lead["effort"],
-                                        "concurrency": 1, "profile": r["name"], "role": "lead"}
+            tables[lead["agent_id"]] = {**table_fields(cfg, lead), "concurrency": 1, "profile": r["name"], "role": "lead"}
         else:
             t["concurrency"] = min(MAX_COUNT, t["concurrency"] + 1)
         for c in r["coders"]:
@@ -235,11 +360,31 @@ def wanted(cfg: Config) -> dict[str, dict[str, Any]]:
                 continue
             t = tables.get(c["agent_id"])
             if t is None:
-                tables[c["agent_id"]] = {"adapter": c["adapter"], "model": c["model"], "effort": c["effort"],
-                                         "concurrency": c["count"], "profile": r["name"], "role": "coder"}
+                tables[c["agent_id"]] = {**table_fields(cfg, c), "concurrency": c["count"], "profile": r["name"], "role": "coder"}
             else:
                 t["concurrency"] = max(t["concurrency"], c["count"])
     return tables
+
+
+# The keys of an `[agents.*]` table that a definition owns: the app writes them and takes them away again.
+TABLE_KEYS = ("adapter", "model", "effort", "endpoint", "base_url", "api_format", "key_env", "context", "permission_mode",
+              "timeout", "flags", "env", "mcp_servers")
+
+
+def table_fields(cfg: Config, role: dict[str, Any]) -> dict[str, Any]:
+    """An agent definition as the keys of its worker table, with its endpoint resolved to an address."""
+    out: dict[str, Any] = {"adapter": role["adapter"], "model": role.get("model"), "effort": role.get("effort")}
+    for k in EXTRAS:
+        if role.get(k) not in (None, "", [], {}):
+            out[k] = role[k]
+    out.update(endpoints.resolve(cfg, role))
+    return out
+
+
+def wanted_harnesses(cfg: Config) -> dict[str, dict[str, Any]]:
+    """The declared harnesses, valid ones only, as the worker should have them under `[harnesses.*]`."""
+    from .workers import harness
+    return {n: s for n, s in harness.listing(cfg.raw.get("harnesses") or {}).items() if not s.get("error")}
 
 
 def describe(r: dict[str, Any]) -> str:
@@ -247,7 +392,8 @@ def describe(r: dict[str, Any]) -> str:
     def role(x: dict[str, Any] | None) -> str:
         if not x:
             return "?"
-        return " ".join(s for s in (x.get("adapter"), x.get("model"), x.get("effort")) if s)
+        via = f"via {x['endpoint']}" if x.get("endpoint") else None
+        return " ".join(s for s in (x.get("adapter"), x.get("model"), x.get("effort"), via) if s)
     if r.get("error"):
         return f"{r.get('name')}: {r['error']}"
     coders = ", ".join(f"{role(c)} ×{c['count']}" for c in r.get("coders") or [])
@@ -255,15 +401,14 @@ def describe(r: dict[str, Any]) -> str:
 
 
 def chat_role(cfg: Config) -> dict[str, Any]:
-    """The chat agent's model and effort: `[chat]` in config.toml, validated like a profile role (Claude Code only)."""
-    from .workers import adapters
-    raw = cfg.raw.get("chat") or {}
+    """The chat agent's definition: `[chat]` in config.toml, validated like a profile role. It runs on Claude Code
+    unless `adapter` names Codex or an ACP harness."""
+    raw = dict(cfg.raw.get("chat") or {})
+    raw.pop("enabled", None)
     try:
-        r = _role({"model": raw.get("model"), "effort": raw.get("effort")}, "chat", adapters.ADAPTERS, adapters.EFFORTS,
-                  adapters.EFFORT_FLAGS, fixed_adapter="claude_code")
+        return _role(raw, "chat", cfg, chat=True)
     except ProfileError as e:
         return {"adapter": "claude_code", "model": None, "effort": None, "error": str(e)}
-    return r
 
 
 def default_profile(cfg: Config) -> str | None:

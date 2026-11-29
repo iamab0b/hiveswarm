@@ -104,7 +104,8 @@ def _lanes() -> dict[str, dict[str, Any]]:
         b = int(busy.get(aid, 0))
         out[aid] = {"capacity": cap, "busy": b, "free": max(0, cap - b), "sessions": "sessions" in capabilities,
                     "host": a["host"], "capabilities": capabilities, "provider": a["provider"] or aid,
-                    "model": a["model"], "effort": a["effort"]}
+                    "model": a["model"], "effort": a["effort"],
+                    "context": int(a["context"]) if "context" in a.keys() and a["context"] else None}
     if prime_agent.available():
         b = int(busy.get(prime_agent.AGENT, 0))
         out[prime_agent.AGENT] = {"capacity": 1, "busy": b, "free": max(0, 1 - b), "sessions": False, "host": "hub",
@@ -184,6 +185,10 @@ def advise(project: str, tasks: list[dict[str, Any]]) -> dict[str, Any]:
             pool = [a for a in pool if "agent_loop" in lanes[a]["capabilities"]]
         if c["needs_tools"] > 0.7:
             pool = [a for a in pool if "tools" in lanes[a]["capabilities"]]
+        need = int(len(spec) / 3.5) + 6000
+        roomy = [a for a in pool if not lanes[a].get("context") or lanes[a]["context"] >= need]
+        if roomy:
+            pool = roomy
         scored = []
         for a in pool:
             prov = lanes[a].get("provider") or a

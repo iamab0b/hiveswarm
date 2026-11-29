@@ -43,7 +43,7 @@ const COLLAPSED_PX = 28;
  *  tile, headless work a small one; a tile that needs you grows, and so does the one you are looking at. */
 function weightOf(t: Task, role: TileRole, focused: boolean): number {
   // headless work and an agent still waiting for a lane have little to show; a terminal needs room
-  let w = role === "task" || !sessionOf(t).tmux ? 1.4 : 3;
+  let w = role === "task" || (!sessionOf(t).tmux && role !== "shell") ? 1.4 : 3;
   if (loudAttention(t)) w *= 1.7;
   if (focused) w = Math.max(w, 3.2);
   return w;
@@ -100,6 +100,8 @@ export interface WorkspaceProps {
 export function Workspace({ project, chat, chatPlaceholder, lead, leadPlaceholder, agents, done, queued, now, onStop, onContinue, onFreshChat }: WorkspaceProps) {
   const key = project || HOME;
   const openDetail = useStore((s) => s.openDetail);
+  const pendingFocus = useStore((s) => s.pendingFocus);
+  const setPendingFocus = useStore((s) => s.setPendingFocus);
   const [saved, setSaved] = useState<Saved>(() => load(key));
   const [focused, setFocused] = useState<string | null>(null);
   const [zoomed, setZoomed] = useState<string | null>(null);
@@ -143,6 +145,15 @@ export function Workspace({ project, chat, chatPlaceholder, lead, leadPlaceholde
     setFocused(chat?.id || lead?.id || ids[0] || null);
   }, [ids, focused, chat, lead?.id]);
   useEffect(() => { if (zoomed && !ids.includes(zoomed)) setZoomed(null); }, [ids, zoomed]);
+  // a tile someone asked for by key (the newest one that needs you, a shell just opened) gets the keyboard when it is here
+  useEffect(() => {
+    if (!pendingFocus || !ids.includes(pendingFocus)) return;
+    chose.current = true;
+    focusedRef.current = pendingFocus;
+    setFocused(pendingFocus);
+    setZoomed(null);
+    setPendingFocus(null);
+  }, [pendingFocus, ids, setPendingFocus]);
 
   // Ctrl+Shift+arrows / Z / D, forwarded by the shell
   useEffect(() => {
@@ -151,6 +162,7 @@ export function Workspace({ project, chat, chatPlaceholder, lead, leadPlaceholde
       const focused = focusedRef.current;
       if (k.kind === "zoom") { setZoomed((z) => (z ? null : focused)); return; }
       if (k.kind === "detail") { if (focused) openDetail(focused); return; }
+      if (k.kind === "find") { if (focused) window.dispatchEvent(new CustomEvent("hm:find", { detail: focused })); return; }
       if (k.kind !== "focus" || !areaRef.current) return;
       const tiles = Array.from(areaRef.current.querySelectorAll<HTMLElement>("[data-tile]"));
       const cur = tiles.find((el) => el.dataset.tile === focused);
@@ -321,5 +333,5 @@ function DoneStrip({ done, queued }: { done: Task[]; queued: number }) {
 }
 
 export function isDoneForStrip(t: Task): boolean {
-  return isTerminal(t.state) && roleOf(t) !== "chat";
+  return isTerminal(t.state) && roleOf(t) !== "chat" && roleOf(t) !== "shell";
 }

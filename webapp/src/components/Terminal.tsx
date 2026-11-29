@@ -3,7 +3,10 @@ import { Terminal as XTerm } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { ClipboardAddon } from "@xterm/addon-clipboard";
+import { SearchAddon } from "@xterm/addon-search";
 import { toast } from "sonner";
+import { ChevronDown, ChevronUp, X } from "lucide-react";
+import { api } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { isAppCombo } from "@/lib/keys";
 
@@ -93,6 +96,41 @@ export function Terminal({ tid, mode = "attach", fontSize = 13, className, dark 
   const handing = useRef(false);
   const [status, setStatus] = useState<{ s: Status; msg?: string }>({ s: "connecting" });
   const mini = mode === "mini";
+  const searchRef = useRef<SearchAddon | null>(null);
+  const [finding, setFinding] = useState(false);
+  const [query, setQuery] = useState("");
+  const [history, setHistory] = useState<string[] | null>(null);
+  const findRef = useRef<HTMLInputElement>(null);
+
+  // Ctrl+Shift+F, sent by the workspace to the tile that has the focus
+  useEffect(() => {
+    if (mini) return;
+    const onFind = (ev: Event) => {
+      if ((ev as CustomEvent).detail !== tid) return;
+      setFinding(true);
+      setHistory(null);
+      api.sessionScreen(tid, 3000).then((text) => setHistory(text.split("\n"))).catch(() => setHistory([]));
+    };
+    window.addEventListener("hm:find", onFind);
+    return () => window.removeEventListener("hm:find", onFind);
+  }, [tid, mini]);
+  // the find field takes the keyboard as soon as it is on the page (and again when asked for while already open)
+  useEffect(() => {
+    if (!finding) return;
+    const t = setTimeout(() => { findRef.current?.focus(); findRef.current?.select(); }, 0);
+    return () => clearTimeout(t);
+  }, [finding, history === null]);  // eslint-disable-line react-hooks/exhaustive-deps
+  const closeFind = () => {
+    setFinding(false);
+    searchRef.current?.clearDecorations();
+    termRef.current?.focus();
+  };
+  const step = (back: boolean) => {
+    if (!query) return;
+    const opts = { caseSensitive: false, decorations: { matchOverviewRuler: "#e2ab3a", activeMatchColorOverviewRuler: "#e2ab3a", matchBackground: "#5a4513", activeMatchBackground: "#b7820e" } };
+    if (back) searchRef.current?.findPrevious(query, opts); else searchRef.current?.findNext(query, opts);
+  };
+  const hits = finding && query.length > 1 && history ? history.map((line, i) => ({ line, i })).filter((x) => x.line.toLowerCase().includes(query.toLowerCase())) : [];
 
   useEffect(() => {
     const el = ref.current;
@@ -115,6 +153,9 @@ export function Terminal({ tid, mode = "attach", fontSize = 13, className, dark 
     const fit = new FitAddon();
     term.loadAddon(fit);
     if (!mini) {
+      const search = new SearchAddon();
+      term.loadAddon(search);
+      searchRef.current = search;
       term.loadAddon(new WebLinksAddon());
       term.loadAddon(new ClipboardAddon(undefined, {
         readText: async () => "",
@@ -313,6 +354,35 @@ export function Terminal({ tid, mode = "attach", fontSize = 13, className, dark 
     <div ref={boxRef} data-term={mode} className={cn("group relative h-full w-full overflow-hidden", dark ? "bg-[#0b0e13]" : "bg-white", className)}
       onMouseDown={() => onFocus?.()}>
       <div ref={ref} className={mini ? "pointer-events-none absolute left-0 top-0 origin-top-left" : "h-full w-full"} onClick={() => !mini && termRef.current?.focus()} />
+      {finding && !mini ? (
+        <div className="absolute right-2 top-2 z-10 w-[min(420px,calc(100%-16px))] rounded-md border border-border-strong bg-surface text-fg shadow-[var(--shadow-pop)]" data-find={tid}
+          onMouseDown={(e) => e.stopPropagation()}>
+          <div className="flex items-center gap-1 p-1">
+            <input ref={findRef} value={query} placeholder="find in this terminal" spellCheck={false}
+              className="h-7 min-w-0 flex-1 rounded-sm bg-surface-2 px-2 text-[12.5px] text-fg placeholder:text-dim focus:outline-none"
+              onChange={(e) => { setQuery(e.target.value); if (e.target.value) searchRef.current?.findNext(e.target.value, { incremental: true, caseSensitive: false, decorations: { matchOverviewRuler: "#e2ab3a", activeMatchColorOverviewRuler: "#e2ab3a", matchBackground: "#5a4513", activeMatchBackground: "#b7820e" } }); else searchRef.current?.clearDecorations(); }}
+              onKeyDown={(e) => {
+                e.stopPropagation();
+                if (e.key === "Escape") { e.preventDefault(); closeFind(); }
+                else if (e.key === "Enter") { e.preventDefault(); step(e.shiftKey); }
+              }} />
+            <span className="num shrink-0 px-1 text-[11px] text-dim" data-find-count>{query.length > 1 ? (history === null ? "…" : `${hits.length} line${hits.length === 1 ? "" : "s"}`) : ""}</span>
+            <button type="button" aria-label="previous" className="flex h-6 w-6 items-center justify-center rounded-sm text-muted hover:bg-surface-2 hover:text-fg" onClick={() => step(true)}><ChevronUp className="h-3.5 w-3.5" /></button>
+            <button type="button" aria-label="next" className="flex h-6 w-6 items-center justify-center rounded-sm text-muted hover:bg-surface-2 hover:text-fg" onClick={() => step(false)}><ChevronDown className="h-3.5 w-3.5" /></button>
+            <button type="button" aria-label="close find" className="flex h-6 w-6 items-center justify-center rounded-sm text-muted hover:bg-surface-2 hover:text-fg" onClick={closeFind}><X className="h-3.5 w-3.5" /></button>
+          </div>
+          {hits.length ? (
+            <div className="max-h-[220px] overflow-y-auto border-t border-border py-1" data-find-hits>
+              {hits.slice(-60).map((h) => (
+                <div key={h.i} className="mono truncate px-2 text-[11.5px] leading-[18px] text-muted" title={h.line}>
+                  <span className="num mr-2 text-dim">{h.i - (history?.length || 0)}</span>{h.line.trim().slice(0, 200)}
+                </div>
+              ))}
+            </div>
+          ) : null}
+          <div className="border-t border-border px-2 py-1 text-[10.5px] leading-4 text-dim">Enter next on screen · Shift+Enter previous · Esc closes · the list is the terminal's history, newest last</div>
+        </div>
+      ) : null}
       {status.s !== "open" ? (
         <div className="pointer-events-none absolute inset-x-0 bottom-2 flex justify-center">
           <span className="rounded-full border border-border bg-surface/90 px-2.5 py-0.5 text-[11px] text-muted backdrop-blur">

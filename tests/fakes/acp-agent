@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""A fake Agent Client Protocol agent for the test suite: JSON-RPC 2.0 over stdio, one message per line.
+
+It edits `add.py` in the session's directory when given a task (asking permission first and writing through the
+client's `fs/write_text_file`), and answers a few probe prompts so tests can see what the client sent it:
+
+    mcp?        the MCP servers the session was opened with (names and env)
+    config?     the current model, thought level and mode
+    write <f>   ask to edit a file (a read-only client must refuse)
+"""
+import json
+import os
+import sys
+import time
+
+STEP = float(os.environ.get("FAKE_STEP", "0.05"))
+state = {"n": 0, "sessions": {}, "config": {"model": "fake-small", "thought_level": "low", "mode": "ask"}}
+
+
+def send(msg):
+    sys.stdout.write(json.dumps(msg) + "\n")
+    sys.stdout.flush()
+
+
+def call(method, params):
+    state["n"] += 1
+    rid = f"a{state['n']}"
+    send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            sys.exit(0)
+        msg = json.loads(line)
+        if msg.get("id") == rid:
+            return msg
+        if msg.get("method") == "session/cancel":
+            state["cancelled"] = True
+
+
+def update(sid, **u):
+    send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": u}})
+
+
+def say(sid, text):
+    update(sid, sessionUpdate="agent_message_chunk", content={"type": "text", "text": text})
+
+
+def options():
+    c = state["config"]
+    return [
+        {"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": c["model"],
+         "options": [{"value": "fake-small", "name": "Small"}, {"value": "fake-large", "name": "Large"}]},
+        {"id": "thinking", "name": "Thinking", "category": "thought_level", "type": "select", "currentValue": c["thought_level"],
+         "options": [{"value": "low", "name": "Low"}, {"value": "high", "name": "High"}]},
+        {"id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": c["mode"],
+         "options": [{"value": "ask", "name": "Ask"}, {"value": "auto", "name": "Auto"}]},
+    ]
+
+
+def edit(sid, cwd, path, line):
+    tc = f"call_{int(time.time() * 1000)}"
+    update(sid, sessionUpdate="tool_call", toolCallId=tc, title=f"Edit {path}", kind="edit", status="pending",
+           rawInput={"path": path})
+    res = call("session/request_permission", {"sessionId": sid, "toolCall": {"toolCallId": tc, "title": f"Edit {path}", "kind": "edit", "rawInput": {"path": path}},
+                                              "options": [{"optionId": "allow-once", "name": "Allow once", "kind": "allow_once"},
+                                                          {"optionId": "reject-once", "name": "Reject", "kind": "reject_once"}]})
+    outcome = ((res.get("result") or {}).get("outcome") or {})
+    if outcome.get("outcome") != "selected" or outcome.get("optionId") != "allow-once":
+        update(sid, sessionUpdate="tool_call_update", toolCallId=tc, status="failed",
+               content=[{"type": "content", "content": {"type": "text", "text": "permission denied"}}])
+        return False
+    full = os.path.join(cwd, path)
+    old = call("fs/read_text_file", {"sessionId": sid, "path": full})
+    text = ((old.get("result") or {}).get("content") or "") if "error" not in old else ""
+    w = call("fs/write_text_file", {"sessionId": sid, "path": full, "content": text + line})
+    if "error" in w:
+        update(sid, sessionUpdate="tool_call_update", toolCallId=tc, status="failed",
+               content=[{"type": "content", "content": {"type": "text", "text": w["error"].get("message", "write failed")}}])
+        return False
+    update(sid, sessionUpdate="tool_call_update", toolCallId=tc, status="completed",
+           content=[{"type": "content", "content": {"type": "text", "text": f"wrote {path}"}}])
+    return True
+
+
+def prompt(sid, text):
+    s = state["sessions"][sid]
+    low = text.strip().lower()
+    last = low.splitlines()[-1].strip() if low else ""
+    time.sleep(STEP)
+    if last == "mcp?":
+        servers = [{"name": m.get("name"), "env": {e["name"]: e["value"] for e in m.get("env") or []}} for m in s["mcp"]]
+        say(sid, "mcp servers: " + json.dumps(servers, sort_keys=True))
+    elif last == "config?":
+        say(sid, "config: " + json.dumps(state["config"], sort_keys=True))
+    elif last == "system?":
+        say(sid, f"first prompt was {len(s['first'])} chars and began: {s['first'][:60]!r}")
+    elif last.startswith("write "):
+        ok = edit(sid, s["cwd"], last.split(None, 1)[1], "# written by the fake acp agent\n")
+        say(sid, "wrote it" if ok else "could not write it")
+    else:
+        update(sid, sessionUpdate="agent_thought_chunk", content={"type": "text", "text": "reading the task"})
+        say(sid, "Looking at the task.\n\n")
+        update(sid, sessionUpdate="plan", entries=[{"content": "append a note to add.py", "priority": "high", "status": "pending"}])
+        ok = edit(sid, s["cwd"], "add.py", f"# acp agent ({state['config']['model']}, {state['config']['thought_level']}) was here\n")
+        say(sid, "Changed: add.py, appended a note\nTested: nothing to run\nDeferred: none" if ok else "I could not change add.py.")
+    return "cancelled" if state.pop("cancelled", False) else "end_turn"
+
+
+def main():
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        msg = json.loads(line)
+        method, params, rid = msg.get("method"), msg.get("params") or {}, msg.get("id")
+        if method == "initialize":
+            send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True},
+                                                          "agentInfo": {"name": "fake-acp", "version": "0.1"}, "authMethods": []}})
+        elif method in ("session/new", "session/load"):
+            sid = params.get("sessionId") or f"sess_{os.getpid()}_{len(state['sessions'])}"
+            state["sessions"][sid] = {"cwd": params.get("cwd"), "mcp": params.get("mcpServers") or [], "first": ""}
+            result = {"configOptions": options()}
+            if method == "session/new":
+                result["sessionId"] = sid
+            send({"jsonrpc": "2.0", "id": rid, "result": result})
+        elif method == "session/set_config_option":
+            for o in options():
+                if o["id"] == params.get("configId"):
+                    state["config"][o["category"]] = params.get("value")
+            send({"jsonrpc": "2.0", "id": rid, "result": {"configOptions": options()}})
+        elif method == "session/prompt":
+            sid = params.get("sessionId")
+            text = "\n".join(b.get("text", "") for b in params.get("prompt") or [] if b.get("type") == "text")
+            s = state["sessions"].get(sid)
+            if s is None:
+                send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "no such session"}})
+                continue
+            if not s["first"]:
+                s["first"] = text
+            stop = prompt(sid, text)
+            send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": stop}})
+        elif method == "session/cancel":
+            state["cancelled"] = True
+        elif rid is not None:
+            send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"unknown method {method}"}})
+
+
+if __name__ == "__main__":
+    main()
