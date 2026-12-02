@@ -7,6 +7,7 @@ import os
 import re
 import shlex
 import shutil
+import socketserver
 import subprocess
 import sys
 import tempfile
@@ -32,6 +33,21 @@ QUESTION_RE = re.compile(r"(?i)(what would you like|which option|how should i pr
                          r"which (one|approach) (do you|would you)|select an option)")
 LIMIT_RE = re.compile(r"(?i)(usage limit reached|hit your (usage|session|weekly) limit|5-hour limit reached|"
                       r"(session|weekly) limit.*resets|rate limit.*try again)")
+
+
+SLOW_START = 2.0  # seconds; a part of the session host's start that takes longer than this is named in the log
+
+
+class LoopbackHTTPServer(ThreadingHTTPServer):
+    """An HTTP listener that binds without asking the resolver for the machine's name. The standard server looks
+    its own address up (`socket.getfqdn`) every time it binds; on a machine whose name does not resolve (a Mac off
+    its home network, a CI runner) that one call can take half a minute, and the worker registers that much later."""
+
+    def server_bind(self) -> None:
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = int(port)
 
 
 REMINDER_GRACE = 90.0  # seconds after a typed reminder during which screen activity is taken as the agent's reply to it
@@ -250,7 +266,11 @@ class SessionHost:
         os.chmod(self.script, 0o755)
 
     def start(self) -> None:
+        t0 = time.monotonic()
         ensure_server()
+        t1 = time.monotonic()
+        if t1 - t0 > SLOW_START:
+            log.warning("starting the tmux server took %.1f s", t1 - t0)
         host = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -281,7 +301,10 @@ class SessionHost:
                 if out:
                     self.wfile.write(out)
 
-        self._server = ThreadingHTTPServer(("127.0.0.1", self.hook_port), Handler)
+        t2 = time.monotonic()
+        self._server = LoopbackHTTPServer(("127.0.0.1", self.hook_port), Handler)
+        if time.monotonic() - t2 > SLOW_START:
+            log.warning("opening the hook listener took %.1f s", time.monotonic() - t2)
         self.hook_port = int(self._server.server_address[1])
         threading.Thread(target=self._server.serve_forever, daemon=True, name="hook-server").start()
         threading.Thread(target=self._command_loop, daemon=True, name="session-commands").start()

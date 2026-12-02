@@ -137,7 +137,7 @@ timeout = 300
         self._spawn("-m", "hiveswarm.daemon")
         self.wait_http("/health")
         self._spawn("-m", "hiveswarm.workers.remote", "--config", str(self.home / "worker.toml"))
-        self.wait_for(lambda: any(a["alive"] for a in self.get("/agents")), 30, "worker registration")
+        self.wait_for(lambda: any(a["alive"] for a in self.get("/agents")), 120, "worker registration")
 
     def stop(self) -> None:
         for p in reversed(self.procs):
@@ -211,8 +211,8 @@ timeout = 300
 def stack(tmp_path_factory: pytest.TempPathFactory) -> Any:
     home = tmp_path_factory.mktemp("hs")
     st = Stack(home)
-    st.start()
     try:
+        st.start()
         yield st
     finally:
         st.stop()

@@ -26,7 +26,7 @@ Then check the release page, download the installer for your own machine and go 
 
 Signing: macOS builds are ad-hoc signed and not notarized (macOS 15 and later: System Settings → Privacy & Security → Open Anyway after the first try; earlier: right-click → Open; [desktop.md](desktop.md#macos)); Windows builds are unsigned (SmartScreen shows "unknown publisher" until the app has reputation). Both are fine for 0.x; a signing certificate can be added to the workflow later without changing anything else.
 
-CI also has a `test-macos` job (the engine's tests and the app's boot on a macOS runner). It is new in 0.5.1 and reports without failing the run (`continue-on-error`) until it has been green for a while; read it on every push, and make it required once it is.
+CI also has two macOS jobs: `test-macos` (the engine's tests) and `desktop-macos` (the app's boot from the wheel, on a runner with no engine installed). They are new in 0.5.1 and report without failing the run (`continue-on-error`) until they have been green for a while; read them on every push, and make them required once they are. Each has a time limit.
 
 ## Released
 
@@ -41,7 +41,7 @@ CI also has a `test-macos` job (the engine's tests and the app's boot on a macOS
 
 ## After 0.5
 
-- 0.5.x: bug fixes from first use of the tracker, of real third-party harnesses and endpoints, and of macOS; the `test-macos` job made required once it is green; no interface changes.
+- 0.5.x: bug fixes from first use of the tracker, of real third-party harnesses and endpoints, and of macOS; the `test-macos` and `desktop-macos` jobs made required once they are green; no interface changes.
 - Later: sync with an outside tracker (Linear, Plane, GitHub Issues); recurring loops; the daemon HTTP API gets a version prefix; worker config validated with a schema and `hm doctor`; a notarized macOS build and a launchd unit; token budgets for harnesses other than Claude Code.
 - Adapter contract and MCP tool set are frozen at 1.0.
 

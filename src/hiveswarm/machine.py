@@ -12,6 +12,7 @@ import os
 import socket
 import subprocess
 import sys
+import threading
 
 
 @functools.lru_cache(maxsize=1)
@@ -29,3 +30,22 @@ def name() -> str:
         host = socket.gethostname()
         return host[:-len(".local")] if host.endswith(".local") else host
     return socket.gethostname()
+
+
+@functools.lru_cache(maxsize=1)
+def fqdn(timeout: float = 2.0) -> str:
+    """This machine's full name as the resolver gives it, or "" when the resolver does not answer in `timeout`
+    seconds. Asking for it can take half a minute on a machine whose name does not resolve (a Mac off its home
+    network), so the question is put on a thread and given up on; the answer is kept for the life of the process."""
+    out: list[str] = []
+
+    def ask() -> None:
+        try:
+            out.append(socket.getfqdn())
+        except OSError:
+            pass
+
+    t = threading.Thread(target=ask, daemon=True, name="fqdn")
+    t.start()
+    t.join(timeout)
+    return out[0] if out else ""

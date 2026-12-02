@@ -4,7 +4,7 @@ All notable changes to Hiveswarm. The format follows [Keep a Changelog](https://
 
 ## [Unreleased]
 
-## [0.5.1] — 2026-11-29
+## [0.5.1] — 2026-12-01
 
 macOS, agents from the ACP registry, budgets, and five things the tracker and the catalog were missing. Upgrading: install the 0.5.1 wheel on the hub first, then let the desktop app upgrade the laptop (or `uv tool install --force` the wheel there). The hub's database gains three columns by itself on first start (`issues.recap`, `issues.suggestion`, `tasks.budget`); `config.toml` and `worker.toml` need no change, and every new key is optional. Nothing new is switched on by the upgrade except the first triage pass, which only suggests.
 
@@ -26,10 +26,12 @@ macOS, agents from the ACP registry, budgets, and five things the tracker and th
 - Editing a declared harness in the app keeps its `env` table.
 
 ### Fixed
-- `hm up` did not notice a worker that was already running on macOS (its check read `pgrep -af` output in the Linux format and `/proc`).
+- `hm up` did not notice a worker that was already running on macOS (its check read `pgrep -af` output in the Linux format and `/proc`). A worker's own HOME is read on macOS too (from `ps`, as from `/proc` on Linux), so a worker started for another home, as a test or a second install has, is not taken for this install's.
+- **A worker took about 35 seconds longer to register on a machine whose name does not resolve** (a Mac off its home network, a CI runner). The listener for Claude Code's hooks asked the resolver for the machine's name every time it opened; it no longer asks. The worker's log says so when starting tmux or opening that listener takes more than two seconds.
+- **`hm up` in hub mode took over a minute to start on such a machine**, close to the 90 seconds the desktop app waits for it. Deciding whether the hub's address is this machine no longer waits on the resolver: an IP address is never looked up, and a name is given two seconds.
 
 ### Not in this release
-- **A run on a real Mac.** The macOS work was written and reviewed against how macOS behaves, unit-tested where that is possible on Linux, and wired into CI on a macOS runner, whose first result arrives with this release's first push. That job reports without failing the run until it has been green for a while. Nobody has yet opened the app on a Mac.
+- **A run on a real Mac.** The macOS work was written and reviewed against how macOS behaves, unit-tested where that is possible on Linux, and wired into CI on a macOS runner in two jobs: `test-macos` (the engine's tests) and `desktop-macos` (the app's boot from the wheel). Their first run, before this release was tagged, found the two slow starts and the worker check listed under *Fixed*, and stopped before most of the engine's tests had run on macOS. Both jobs report without failing the run until they have been green for a while. Nobody has yet opened the app on a Mac.
 - Apple Developer ID signing and notarization of the macOS app: it is ad-hoc signed, so macOS asks before the first start.
 - A launchd service for the engine on macOS: the desktop app runs it, or `hm up` in a terminal.
 - Token budgets for harnesses other than Claude Code, and any budget for headless tasks on them or on the hub's own lanes.

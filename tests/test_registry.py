@@ -62,7 +62,8 @@ class Shelf:
         self.here = registry.platform_keys()[0]
         self.other = "windows-x86_64" if not self.here.startswith("windows") else "linux-x86_64"
         handler = functools.partial(Quiet, directory=str(root))
-        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", port), handler)
+        from hiveswarm.workers.session_host import LoopbackHTTPServer
+        self.server = LoopbackHTTPServer(("127.0.0.1", port), handler)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.write(version="1.2.0")
 
@@ -182,6 +183,18 @@ def test_an_agent_is_installed_checked_and_updated(shelf, tmp_path):
     assert registry.remove("quill")["harness"] == "quill" and not home.exists()
     with pytest.raises(registry.RegistryError, match="not installed here"):
         registry.remove("quill")
+
+
+def test_a_home_reached_through_a_symlink_installs(shelf, tmp_path, monkeypatch):
+    """A Hiveswarm home under a linked folder (macOS keeps /tmp and /var behind /private) installs like any other."""
+    from hiveswarm import registry
+    (tmp_path / "real").mkdir()
+    (tmp_path / "link").symlink_to(tmp_path / "real", target_is_directory=True)
+    monkeypatch.setenv("HIVESWARM_HOME", str(tmp_path / "link" / "home"))
+    got = registry.install("quill")
+    exe = tmp_path / "link" / "home" / "acp" / "quill" / "current" / "quill" / "bin" / "quill"
+    assert got["spec"]["command"] == [str(exe), "--acp"] and exe.is_file()
+    registry.remove("quill")
 
 
 def test_archives_of_every_kind_and_what_is_refused(shelf, tmp_path):

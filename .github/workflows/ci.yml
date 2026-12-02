@@ -38,12 +38,31 @@ jobs:
         if: failure()
         run: find /tmp -name stack.log -exec tail -n 200 {} \; 2>/dev/null || true
 
-  # macOS is a supported platform from 0.5.1. This job is new and has not run on a Mac before it was added, so for
-  # now a failure in it is reported without failing the run: read it, fix it, and remove continue-on-error once it
-  # has been green for a few pushes.
+  # macOS is a supported platform from 0.5.1. These two jobs are new, so for now a failure in them is reported
+  # without failing the run: read it, fix it, and remove continue-on-error once they have been green for a few
+  # pushes. Each has a time limit, so a process left running can not hold the run open.
   test-macos:
     runs-on: macos-latest
     continue-on-error: true
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: brew install tmux
+      - run: pip install -e '.[dev]'
+      - run: pytest -q -m "not e2e" --timeout 300 --durations 15
+      - name: stack log on failure
+        if: failure()
+        run: find "${TMPDIR:-/tmp}" /private/tmp -name stack.log -exec tail -n 200 {} \; 2>/dev/null || true
+
+  # The app's own boot on a Mac, on a runner where no engine is installed yet (the same as the Linux `desktop` job):
+  # with `pip install -e .` on PATH the app finds that engine and installs nothing.
+  desktop-macos:
+    runs-on: macos-latest
+    continue-on-error: true
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -55,18 +74,11 @@ jobs:
           cache: npm
           cache-dependency-path: desktop/package-lock.json
       - run: brew install tmux
-      - run: pip install -e '.[dev]' build
-      - run: pytest -q -m "not e2e" --timeout 300
-      - name: stack log on failure
-        if: failure()
-        run: find "${TMPDIR:-/tmp}" /private/tmp -name stack.log -exec tail -n 200 {} \; 2>/dev/null || true
-      - run: python -m build --wheel
-        if: always()
+      - run: pip install build && python -m build --wheel
       - run: npm ci
-        if: always()
         working-directory: desktop
       - name: engine boots from the wheel on macOS (install, init, up, stop)
-        if: always()
+        timeout-minutes: 20
         run: HIVESWARM_WHEEL_DIR=$GITHUB_WORKSPACE/dist PATH=$GITHUB_WORKSPACE/tests/fakes:$PATH npm test
         working-directory: desktop
 
@@ -119,6 +131,7 @@ jobs:
       - run: npm ci
         working-directory: desktop
       - name: engine boots from the wheel (install, init, up, stop)
+        timeout-minutes: 20
         run: HIVESWARM_WHEEL_DIR=$GITHUB_WORKSPACE/dist PATH=$GITHUB_WORKSPACE/tests/fakes:$PATH npm test
         working-directory: desktop
       - run: npx electron-builder --linux AppImage --publish never

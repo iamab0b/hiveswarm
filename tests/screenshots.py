@@ -118,7 +118,8 @@ def serve_registry(root: Path, port: int):
     class Quiet(http.server.SimpleHTTPRequestHandler):
         def log_message(self, *a) -> None:
             pass
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", port), functools.partial(Quiet, directory=str(root)))
+    from hiveswarm.workers.session_host import LoopbackHTTPServer
+    server = LoopbackHTTPServer(("127.0.0.1", port), functools.partial(Quiet, directory=str(root)))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
 

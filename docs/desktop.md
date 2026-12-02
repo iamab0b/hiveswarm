@@ -76,7 +76,7 @@ What is different on a Mac:
 
 Without the app, the engine alone works the same way as on Linux ([quickstart.md](quickstart.md)): `brew install tmux uv`, install the wheel with `uv tool install`, `hm init`, `hm up`.
 
-**How far this has been tested.** The macOS support was written against how macOS behaves, its logic is unit-tested on Linux, and CI runs the engine's tests and the app's boot on a macOS runner. Nobody had opened the app on a Mac when 0.5.1 was released. If something does not work, the boot screen's log (also `~/Library/Application Support/Hiveswarm/logs/engine.log`) and the output of `hm report` say why; please open an issue with both.
+**How far this has been tested.** The macOS support was written against how macOS behaves, its logic is unit-tested on Linux, and CI runs the engine's tests and the app's boot on a macOS runner (the `test-macos` and `desktop-macos` jobs). Nobody had opened the app on a Mac when 0.5.1 was released. If something does not work, the boot screen's log (also `~/Library/Application Support/Hiveswarm/logs/engine.log`) and the output of `hm report` say why; please open an issue with both.
 
 ## First run
 

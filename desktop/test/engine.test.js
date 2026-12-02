@@ -4,6 +4,7 @@ const assert = require("node:assert");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const { execFileSync } = require("node:child_process");
 const { Engine, shQuote, cleanPath, HM_PATH } = require("../src/engine");
 
 test("shell quoting survives single quotes", () => {
@@ -123,16 +124,40 @@ test("health reports false when nothing listens", async () => {
   assert.deepStrictEqual(await e.health(), { ui: false, daemon: false, version: null });
 });
 
+// An hm already on PATH (a developer's own install, or `pip install -e .` earlier in a CI job) is what the app would
+// use, and the boot test below would then have nothing to install.
+function engineOnPath() {
+  for (const d of (process.env.PATH || "").split(path.delimiter)) {
+    const hm = d && path.join(d, "hm");
+    if (!hm || !fs.existsSync(hm)) continue;
+    try {
+      if (/hiveswarm \d/.test(execFileSync(hm, ["--version"], { encoding: "utf8", timeout: 20000, stdio: ["ignore", "pipe", "ignore"] }))) return hm;
+    } catch {
+      /* some other program called hm: the app installs beside it */
+    }
+  }
+  return null;
+}
+
 // Full boot against a real wheel: installs into a scratch HOME, runs hm init and hm up, then stops. Linux only,
 // needs python3 and network for pip; skipped unless HIVESWARM_WHEEL_DIR points at a directory with the wheel.
-// Runs on Linux and on macOS (CI has a job for each): the same boot the app does on that system.
-test("installs the engine from the wheel, initialises and starts the app", { skip: process.platform === "win32" || !process.env.HIVESWARM_WHEEL_DIR, timeout: 15 * 60 * 1000 }, async () => {
+// Runs on Linux and on macOS (CI has a job for each): the same boot the app does on that system. Both boot tests stop
+// the engine in a `finally`: a failed assertion that left `hm up` running would keep the test runner from ever exiting.
+test("installs the engine from the wheel, initialises and starts the app", { skip: process.platform === "win32" || !process.env.HIVESWARM_WHEEL_DIR, timeout: 15 * 60 * 1000 }, async (t) => {
+  const already = engineOnPath();
+  if (already) {
+    const why = `an engine is already installed at ${already}, so the app would use it and install nothing; this test needs a PATH without hm`;
+    if (process.env.CI) assert.fail(why);
+    t.skip(why);
+    return;
+  }
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "hs-home-"));
   const res = fs.mkdtempSync(path.join(os.tmpdir(), "hs-res-"));
   fs.mkdirSync(path.join(res, "engine"));
   for (const f of fs.readdirSync(process.env.HIVESWARM_WHEEL_DIR)) {
     if (f.endsWith(".whl")) fs.copyFileSync(path.join(process.env.HIVESWARM_WHEEL_DIR, f), path.join(res, "engine", f));
   }
+  const oldHome = process.env.HOME;
   process.env.HOME = home;
   delete process.env.HIVESWARM_HOME;
   delete process.env.HIVESWARM_CONFIG;
@@ -141,16 +166,21 @@ test("installs the engine from the wheel, initialises and starts the app", { ski
   const port = 17000 + Math.floor(Math.random() * 1000);
   const e = new Engine({ resourcesPath: res, logPath: path.join(home, "engine.log"), settings: { port }, platform: process.platform });
   e.on("log", (l) => process.stdout.write("  | " + l + "\n"));
-  const ok = await e.start();
-  assert.strictEqual(ok, true, "engine started");
-  assert.ok(fs.existsSync(path.join(home, ".hiveswarm", "venv", "bin", "hm")));
-  assert.ok(fs.existsSync(path.join(home, ".hiveswarm", "config.toml")));
-  assert.ok(fs.existsSync(path.join(home, ".local", "bin", "hm")));
-  const h = await e.health();
-  assert.ok(h.ui, "app answers");
-  await e.stop();
-  assert.strictEqual(e.proc, null);
-  assert.strictEqual(e.state, "stopped");
+  try {
+    const ok = await e.start();
+    assert.strictEqual(ok, true, "engine started");
+    assert.ok(fs.existsSync(path.join(home, ".hiveswarm", "venv", "bin", "hm")), "the engine was installed into the home's own venv");
+    assert.ok(fs.existsSync(path.join(home, ".hiveswarm", "config.toml")));
+    assert.ok(fs.existsSync(path.join(home, ".local", "bin", "hm")));
+    const h = await e.health();
+    assert.ok(h.ui, "app answers");
+    await e.stop();
+    assert.strictEqual(e.proc, null);
+    assert.strictEqual(e.state, "stopped");
+  } finally {
+    await e.stop();
+    process.env.HOME = oldHome;
+  }
 });
 
 // A laptop coming from Hivemind: ~/.config/hivemind/worker.toml points at a hub (unreachable here). The app installs the
@@ -187,6 +217,7 @@ test("migrates a Hivemind laptop and starts in hub mode", { skip: process.platfo
     assert.ok(h.ui && h.version, "the app answers and says which version it is");
     await e.stop();
   } finally {
+    await e.stop();
     process.env.HOME = oldHome;
     delete process.env.HIVEMIND_TOKEN;
   }

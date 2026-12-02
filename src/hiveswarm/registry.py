@@ -396,7 +396,7 @@ def install(agent_id: str, how: str | None = None, allow_unverified: bool = Fals
                 current.unlink()
         try:
             current.symlink_to(version, target_is_directory=True)
-            stable = current / exe.relative_to(final)
+            stable = current / exe.resolve().relative_to(final.resolve())
         except OSError:
             stable = exe  # no symlinks here: the command names the version's folder
         command = [portable(stable), *pick["args"]]

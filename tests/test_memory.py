@@ -6,11 +6,12 @@ import json
 import os
 import sys
 import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
 from hiveswarm import memory
 from hiveswarm.memory import HindsightMemory, _fts_query, lesson_from_attempt, prompt_block
+from hiveswarm.workers.session_host import LoopbackHTTPServer
 
 
 def test_fts_query_is_tolerant():
@@ -59,7 +60,7 @@ class _Hindsight(BaseHTTPRequestHandler):
 
 
 def test_hindsight_backend_speaks_the_rest_api():
-    srv = HTTPServer(("127.0.0.1", 0), _Hindsight)
+    srv = LoopbackHTTPServer(("127.0.0.1", 0), _Hindsight)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
         m = HindsightMemory(f"http://127.0.0.1:{srv.server_port}", token="t0k", budget="mid")

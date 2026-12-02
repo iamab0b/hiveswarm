@@ -13,7 +13,7 @@ MAC_PS = """\
  4410 sam              /Users/sam/.hiveswarm/venv/bin/python3 /Users/sam/.hiveswarm/venv/bin/hm up --no-open --ui-port 7790
  4418 sam              /Users/sam/.hiveswarm/venv/bin/python3 -m hiveswarm.workers.remote --config /Users/sam/.hiveswarm/worker.toml
  4502 alex             /Users/alex/.hiveswarm/venv/bin/python3 /Users/alex/.local/bin/hiveswarm-worker
- 4777 sam              ps -axo pid=,user=,command=
+ 4777 sam              ps -axww -o pid=,user=,command=
  4778 sam              grep hiveswarm-worker
 """
 
@@ -69,6 +69,56 @@ def test_a_running_worker_is_found_in_ps_output_of_either_system():
     linux = "  901 sam      /usr/bin/python3 /home/sam/.local/bin/hiveswarm-worker --config /home/sam/.hiveswarm/worker.toml\n  17 root     [kworker/0:1]\n"
     assert [p for p, _, _ in setup_cmd.worker_lines(linux, me=set())] == ["901"]
     assert setup_cmd.other_worker_running() is None or isinstance(setup_cmd.other_worker_running(), str), "runs on this system's ps"
+
+
+def test_home_is_read_from_the_environment_ps_prints_on_macos():
+    from hiveswarm import setup_cmd
+    line = ("/Users/sam/.hiveswarm/venv/bin/python3 -m hiveswarm.workers.remote --config /Users/sam/.hiveswarm/worker.toml "
+            "TERM=xterm-256color SHELL=/bin/zsh HOME=/Users/sam LOGNAME=sam PATH=/opt/homebrew/bin:/usr/bin\n")
+    assert setup_cmd.home_in_ps_env(line) == "/Users/sam"
+    assert setup_cmd.home_in_ps_env("python3 -m x A=1 HOME=/Volumes/My Disk/sam B=2") == "/Volumes/My Disk/sam"
+    assert setup_cmd.home_in_ps_env("python3 -m x A=1 HOME=/Users/sam") == "/Users/sam"
+    assert setup_cmd.home_in_ps_env("python3 -m hiveswarm.workers.remote --config /x/worker.toml") is None
+
+
+def test_a_worker_of_another_home_is_not_this_installs_worker(tmp_path, monkeypatch):
+    """Runs on this system's own `ps` (and /proc where there is one): a worker started with another HOME, as a test
+    stack or a second install has, does not stop `hm up` from starting this one's; a worker with this HOME does."""
+    import os
+    import time
+
+    from hiveswarm import setup_cmd
+    mine, theirs = tmp_path / "mine", tmp_path / "theirs"
+    mine.mkdir()
+    theirs.mkdir()
+    monkeypatch.setenv("HOME", str(mine))
+    monkeypatch.setenv("COLUMNS", "80")  # ps cuts its lines to this width unless it is asked not to
+
+    def stand_in(home):
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)", "hiveswarm-worker"], env={**os.environ, "HOME": str(home)})
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            out = subprocess.run(["ps", "-axww", "-o", "pid=,user=,command="], capture_output=True, text=True).stdout
+            if any(pid == str(p.pid) for pid, _, _ in setup_cmd.worker_lines(out, set())):
+                return p
+            time.sleep(0.2)
+        p.kill()
+        raise AssertionError("the stand-in worker never showed in ps")
+
+    other = stand_in(theirs)
+    try:
+        assert setup_cmd.process_home(str(other.pid)) == str(theirs), "the stand-in's HOME can be read on this system"
+        assert setup_cmd.other_worker_running() is None, "a worker with another HOME is passed over"
+        own = stand_in(mine)
+        try:
+            found = setup_cmd.other_worker_running()
+            assert found and "hiveswarm-worker" in found, "a worker with this HOME is found"
+        finally:
+            own.kill()
+            own.wait()
+    finally:
+        other.kill()
+        other.wait()
 
 
 def test_the_pty_wrapper_fits_the_systems_script():

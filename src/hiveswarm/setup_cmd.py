@@ -120,7 +120,11 @@ def is_local_url(url: str) -> bool:
         return True
     try:
         from . import machine
-        return host in (socket.gethostname().lower(), socket.getfqdn().lower(), machine.name().lower(), machine.name().lower() + ".local")
+        if host in (socket.gethostname().lower(), machine.name().lower(), machine.name().lower() + ".local"):
+            return True
+        if host.replace(".", "").isdigit() or ":" in host:
+            return False
+        return host == machine.fqdn().lower()
     except Exception:
         return False
 
@@ -129,7 +133,9 @@ WORKER_RE = re.compile(r"hiveswarm\.workers\.remote|hiveswarm-worker|hivemind-wo
 
 
 def worker_lines(ps_output: str, me: set[str]) -> list[tuple[str, str, str]]:
-    """The worker processes in the output of `ps -axo pid=,user=,command=`: (pid, user, command line)."""
+    """The worker processes in the output of `ps -axww -o pid=,user=,command=`: (pid, user, command line). The `ww`
+    matters: with COLUMNS set, ps cuts every line to that width even into a pipe, and a long command line loses the
+    part that names the worker."""
     out = []
     for line in ps_output.splitlines():
         parts = line.split(None, 2)
@@ -141,33 +147,63 @@ def worker_lines(ps_output: str, me: set[str]) -> list[tuple[str, str, str]]:
     return out
 
 
+_PS_HOME_RE = re.compile(r"(?:^|\s)HOME=(.*?)(?=\s+[A-Za-z_][A-Za-z0-9_]*=|\s*$)")
+
+
+def home_in_ps_env(text: str) -> str | None:
+    """HOME in the output of `ps -E -ww -o command=`, which prints a process's environment after its command line
+    (`python3 -m x A=1 HOME=/Users/sam B=2`). None when the environment is not shown."""
+    found = _PS_HOME_RE.findall(text.strip())
+    return found[-1] if found else None
+
+
+def process_home(pid: str) -> str | None:
+    """The HOME a process runs with, which says whose worker it is: another user's, or one started for another
+    home on the same account (a test, a second install). None when it cannot be read."""
+    try:
+        env = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+        return next((e[5:].decode(errors="replace") for e in env if e.startswith(b"HOME=")), None)
+    except OSError:
+        pass
+    if sys.platform == "linux":
+        return None
+    # no /proc (macOS): ps shows the environment of the user's own processes, asked for in either of its two styles
+    for argv in (["ps", "-p", pid, "-E", "-ww", "-o", "command="], ["ps", "eww", "-o", "command=", "-p", pid]):
+        try:
+            r = subprocess.run(argv, capture_output=True, text=True, timeout=15)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        home = home_in_ps_env(r.stdout) if r.returncode == 0 else None
+        if home is not None:
+            return home
+    return None
+
+
 def other_worker_running() -> str | None:
     """A worker already running on this machine (a systemd service, another terminal): its command line, or None.
-    Reads the process list with `ps`, which Linux and macOS both have with these options."""
+    Reads the process list with `ps`, which Linux and macOS both have with these options. A worker that runs with
+    another HOME is not this install's and is passed over."""
     if not shutil.which("ps"):
         return None
     try:
-        r = subprocess.run(["ps", "-axo", "pid=,user=,command="], capture_output=True, text=True, timeout=15)
+        r = subprocess.run(["ps", "-axww", "-o", "pid=,user=,command="], capture_output=True, text=True, timeout=15)
     except (OSError, subprocess.SubprocessError):
         return None
-    my_home = str(Path.home())
+    my_home = os.path.realpath(str(Path.home()))
     try:
         import getpass
         my_user = getpass.getuser()
     except Exception:
         my_user = ""
     for pid, user, cmd in worker_lines(r.stdout, {str(os.getpid()), str(os.getppid())}):
-        try:
-            # Linux: the process's own HOME says whose worker it is (another user's, or another test home's)
-            env = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
-            home_of = next((e[5:].decode(errors="replace") for e in env if e.startswith(b"HOME=")), None)
-            if home_of is not None and home_of != my_home:
+        home_of = process_home(pid)
+        if home_of is not None:
+            if os.path.realpath(home_of) != my_home:
                 continue
-        except OSError:
-            # no /proc (macOS), or not ours to read: go by the user the process runs as
+        elif my_user and user and not (my_user.startswith(user.rstrip("+")) or user.isdigit() and user == str(os.getuid())):
+            # its environment is not ours to read: go by the user the process runs as
             # (ps cuts a long user name short, so a prefix is a match)
-            if my_user and user and not (my_user.startswith(user.rstrip("+")) or user.isdigit() and user == str(os.getuid())):
-                continue
+            continue
         return cmd
     return None
 
